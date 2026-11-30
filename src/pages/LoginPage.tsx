@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
-  CalendarCheck2,
   CheckCircle2,
   Eye,
   EyeOff,
@@ -145,9 +144,7 @@ export const LoginPage: React.FC = () => {
         <div className="absolute inset-0 bg-gradient-to-br from-slate-950/40 via-slate-950/25 to-indigo-950/85" />
         <div className="relative flex h-full min-h-screen flex-col justify-between p-10 xl:p-14">
           <div className="flex items-center gap-3 text-white">
-            <span className="grid h-10 w-10 place-items-center rounded-xl bg-white/15 backdrop-blur">
-              <CalendarCheck2 className="h-5 w-5" />
-            </span>
+            <img src="icons/icon-192.png" alt="" className="h-10 w-10 rounded-xl" />
             <div>
               <p className="text-lg font-extrabold tracking-tight">EventFlow</p>
               <p className="text-[10px] font-semibold uppercase tracking-[0.18em] text-white/55">Event OS</p>
@@ -188,7 +185,7 @@ export const LoginPage: React.FC = () => {
       <section className="relative flex min-h-screen flex-col">
         <header className="flex items-center justify-between px-5 py-5 sm:px-8 lg:justify-end">
           <div className="flex items-center gap-2 lg:hidden">
-            <span className="grid h-9 w-9 place-items-center rounded-xl bg-indigo-600 text-white"><CalendarCheck2 className="h-4 w-4" /></span>
+            <img src="icons/icon-192.png" alt="" className="h-9 w-9 rounded-xl" />
             <span className="font-extrabold">EventFlow</span>
           </div>
           <div className="flex items-center gap-2">

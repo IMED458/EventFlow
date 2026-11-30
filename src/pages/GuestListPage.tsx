@@ -460,7 +460,41 @@ export const GuestListPage: React.FC = () => {
 
       {/* Guest Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-        <div className="overflow-x-auto">
+        {/* Phones: one card per guest instead of a wide table */}
+        <ul className="divide-y divide-slate-100 dark:divide-slate-800 sm:hidden">
+          {loading && <li className="px-4 py-8 text-center text-xs text-slate-500">{t.common.loading}</li>}
+          {!loading && guests.length === 0 && <li className="px-4 py-8 text-center text-xs text-slate-500">{t.common.noData}</li>}
+          {!loading &&
+            guests.map((g) => (
+              <li key={g.id} className="flex items-center gap-3 px-4 py-3">
+                <div className="min-w-0 flex-1">
+                  <p className="truncate text-[15px] font-semibold text-slate-900 dark:text-slate-100">
+                    {g.full_name}
+                    {g.is_vip === 1 && <span className="ml-2 text-[11px] font-bold text-amber-600 dark:text-amber-400">VIP</span>}
+                  </p>
+                  <p className="truncate text-xs text-slate-500">
+                    {[g.category_name, g.phone].filter(Boolean).join(' · ') || g.guest_list_name || '—'}
+                  </p>
+                </div>
+                <span className={`shrink-0 font-mono text-sm font-bold tabular-nums ${g.used_admissions > 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'}`}>
+                  {g.used_admissions}/{g.allowed_admissions}
+                </span>
+                <div className="flex shrink-0 items-center gap-1">
+                  {g.has_qr === 1 && can('pass:issue') && (
+                    <button type="button" aria-label={`View QR for ${g.full_name}`} onClick={() => handleOpenQr(g)} className="grid h-10 w-10 place-items-center rounded-xl border border-slate-200 dark:border-slate-700">
+                      <QrCode className="h-4 w-4" />
+                    </button>
+                  )}
+                  {can('guest:edit') && (
+                    <button type="button" aria-label={`Edit ${g.full_name}`} onClick={() => openEditGuest(g)} className="grid h-10 w-10 place-items-center rounded-xl border border-slate-200 dark:border-slate-700">
+                      <Edit2 className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+        </ul>
+        <div className="hidden overflow-x-auto sm:block">
           <table className="w-full text-sm text-left">
             <thead className="bg-slate-50 dark:bg-slate-950/60 text-xs font-medium text-slate-500 border-b border-slate-200 dark:border-slate-800">
               <tr>

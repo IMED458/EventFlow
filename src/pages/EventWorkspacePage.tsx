@@ -113,12 +113,18 @@ export const EventWorkspacePage: React.FC<{ page: PageId; onNavigate: (p: PageId
             </div>
           </div>
           {(can('checkin:scan') || can('checkin:zone_scan')) && (
-            <button type="button" onClick={() => onNavigate('checkin')} className="btn-primary">
+            <button type="button" onClick={() => onNavigate('checkin')} className="btn-primary hidden lg:inline-flex">
               <QrCode className="h-4 w-4" />{L('სკანერი', 'Scanner')}
             </button>
           )}
         </div>
-        <nav aria-label={L('ღონისძიების მენიუ', 'Event menu')} className="flex gap-1 overflow-x-auto border-t border-slate-100 px-2 py-2 dark:border-slate-800 sm:px-3">
+      </div>
+
+      {/* Tabs stay pinned under the app header while scrolling (handy on phones). */}
+      <nav
+        aria-label={L('ღონისძიების მენიუ', 'Event menu')}
+        className="sticky top-16 z-20 -mx-4 flex gap-1 overflow-x-auto border-y border-slate-200/80 bg-white/95 px-3 py-2 backdrop-blur-xl [scrollbar-width:none] dark:border-slate-800 dark:bg-slate-950/95 sm:-mx-6 sm:px-5 lg:mx-0 lg:rounded-2xl lg:border"
+      >
           {tabs.filter((x) => x.show).map((x) => {
             const active = tab === x.id;
             return (
@@ -126,6 +132,7 @@ export const EventWorkspacePage: React.FC<{ page: PageId; onNavigate: (p: PageId
                 key={x.id}
                 type="button"
                 aria-current={active ? 'page' : undefined}
+                ref={active ? (el) => { const bar = el?.parentElement; if (el && bar) bar.scrollLeft = el.offsetLeft - bar.clientWidth / 2 + el.clientWidth / 2; } : undefined}
                 onClick={() => openTab(x.id)}
                 className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-3.5 py-2 text-[13px] font-semibold transition ${
                   active
@@ -137,8 +144,7 @@ export const EventWorkspacePage: React.FC<{ page: PageId; onNavigate: (p: PageId
               </button>
             );
           })}
-        </nav>
-      </div>
+      </nav>
 
       <Suspense fallback={<div className="surface-card grid min-h-48 place-items-center text-sm text-slate-500">{t.common.loading}</div>}>
         {tab === 'event-dashboard' && (

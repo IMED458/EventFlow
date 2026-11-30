@@ -16,6 +16,21 @@
     font-family: var(--font-sans);
     scroll-behavior: smooth;
     background: #f8fafc;
+    /* phones: no automatic text inflation, no double-tap zoom delay */
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* iOS Safari zooms the page when a field with text < 16px gets focus.
+     Keep every form control at 16px on phones so the layout stays still. */
+  @media (max-width: 1023px) {
+    input:not([type='checkbox']):not([type='radio']):not([type='range']),
+    select,
+    textarea {
+      font-size: 16px !important;
+    }
   }
 
   body {

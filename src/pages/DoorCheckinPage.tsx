@@ -14,6 +14,7 @@ import {
   ShieldAlert,
   UserCheck,
   XCircle,
+  Settings2,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 
@@ -90,6 +91,9 @@ export const DoorCheckinPage: React.FC = () => {
   const rafRef = useRef<number | null>(null);
   const lastScannedCodeRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
   const qrImageInputRef = useRef<HTMLInputElement>(null);
+  const lastDecodeRef = useRef(0);
+  const resultRef = useRef<HTMLDivElement>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   useEffect(() => {
     setSelectedGateId('');
@@ -137,14 +141,14 @@ export const DoorCheckinPage: React.FC = () => {
     loadRecentLogs();
   }, [loadRecentLogs]);
 
-  // Recent-entries list: refresh at most every 15 s while scanning fast.
+  // Recent-entries list: refresh at most every 6 s while scanning fast.
   const logsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadRecentLogsSoon = useCallback(() => {
     if (logsTimer.current) return;
     logsTimer.current = setTimeout(() => {
       logsTimer.current = null;
       loadRecentLogs();
-    }, 15_000);
+    }, 6_000);
   }, [loadRecentLogs]);
   useEffect(() => () => {
     if (logsTimer.current) clearTimeout(logsTimer.current);
@@ -179,6 +183,11 @@ export const DoorCheckinPage: React.FC = () => {
   useEffect(() => {
     return () => stopCamera();
   }, [stopCamera]);
+
+  // Bring the verdict into view on small screens.
+  useEffect(() => {
+    if (scanResult) resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, [scanResult]);
 
   const handleConfirmAdmit = useCallback(
     async (passId: string, count: number, idempKey: string, isReentry = false) => {
@@ -304,6 +313,11 @@ export const DoorCheckinPage: React.FC = () => {
       });
       streamRef.current = stream;
       setCameraActive(true);
+      try {
+        localStorage.setItem('ef_scanner_camera', '1');
+      } catch {
+        // ignore
+      }
       setTimeout(() => {
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
@@ -314,9 +328,14 @@ export const DoorCheckinPage: React.FC = () => {
       const scanFrame = () => {
         const video = videoRef.current;
         const canvas = canvasRef.current;
-        if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA) {
-          canvas.width = video.videoWidth;
-          canvas.height = video.videoHeight;
+        const nowTs = performance.now();
+        // Decode ~8 times a second on a downscaled frame: fast enough at the door,
+        // light enough that phones don't heat up or drain the battery.
+        if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA && nowTs - lastDecodeRef.current > 120) {
+          lastDecodeRef.current = nowTs;
+          const scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight));
+          canvas.width = Math.round(video.videoWidth * scale);
+          canvas.height = Math.round(video.videoHeight * scale);
           const ctx = canvas.getContext('2d', { willReadFrequently: true });
           if (ctx) {
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -350,6 +369,18 @@ export const DoorCheckinPage: React.FC = () => {
       );
     }
   };
+
+  // Door phones: reopen the camera automatically if it was on last time.
+  useEffect(() => {
+    let wanted = false;
+    try {
+      wanted = localStorage.getItem('ef_scanner_camera') === '1';
+    } catch {
+      // ignore
+    }
+    if (wanted && typeof navigator.mediaDevices !== 'undefined') startCamera();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleQrFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -448,42 +479,50 @@ export const DoorCheckinPage: React.FC = () => {
 
   return (
     <div className="max-w-4xl mx-auto space-y-5">
-      {/* One scanner for all events: QR codes identify their own event. The event
-          picked here only sets the gate/zone context and the name-list search. */}
-      <div className="rounded-xl border border-indigo-100 bg-indigo-50/60 px-4 py-2.5 text-xs text-indigo-900 dark:border-indigo-900/50 dark:bg-indigo-950/30 dark:text-indigo-200">
-        {lang === 'ka'
-          ? 'ერთი სკანერი ყველა ღონისძიებისთვის — ბილეთი, ინვაითი, VIP თუ ლინკით მიღებული მოსაწვევი ავტომატურად ამოიცნობს თავის ღონისძიებას.'
-          : 'One scanner for every event — tickets, invitations, VIP and link invitations identify their own event automatically.'}
-      </div>
-
-      {/* Live Attendance Mini Strip */}
-      {liveStats && (
-        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <select
-            value={selectedEventId}
-            onChange={(e) => setSelectedEventId(e.target.value)}
-            aria-label={lang === 'ka' ? 'შესასვლელის ღონისძიება' : 'Gate event'}
-            className="max-w-[60%] rounded-lg border border-slate-200 bg-transparent px-2 py-1 font-semibold dark:border-slate-700"
-          >
-            {events.map((ev) => <option key={ev.id} value={ev.id}>{ev.name}</option>)}
-          </select>
-          <div className="flex items-center gap-4 font-mono tabular-nums">
-            <span>
-              {lang === 'ka' ? 'შესული:' : 'Admitted:'}{' '}
-              <strong className="text-emerald-600 dark:text-emerald-400">
-                {(Number((liveStats as any).totalPeopleAdmitted || 0) + localAdmitted).toLocaleString()}
-              </strong>
-            </span>
-            <span>
-              {lang === 'ka' ? 'ტევადობა:' : 'Capacity:'}{' '}
-              <strong>{Number((liveStats as any).totalCapacity || 0).toLocaleString()}</strong>
-            </span>
+      {/* Phone-first: one compact line (event · gate · count); details fold open on tap.
+          QR codes identify their own event, the event picked here only sets gate/zone and list search. */}
+      <div className="rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+        <button
+          type="button"
+          onClick={() => setSettingsOpen((o) => !o)}
+          aria-expanded={settingsOpen}
+          className="flex w-full items-center gap-3 px-4 py-3 text-left"
+        >
+          <div className="min-w-0 flex-1">
+            <p className="truncate text-sm font-bold">{selectedEvent?.name || (lang === 'ka' ? 'ღონისძიება' : 'Event')}</p>
+            <p className="truncate text-xs text-slate-500">
+              {String(gates.find((g) => String(g.id) === selectedGateId)?.name || '—')}
+              {isZoneCheckpoint ? ` · ${String(zones.find((z) => String(z.id) === selectedZoneId)?.name || '')}` : ''}
+            </p>
           </div>
-        </div>
-      )}
-
-      {/* Gate & Zone Controls */}
-      <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {liveStats && (
+            <div className="shrink-0 text-right">
+              <p className="font-mono text-lg font-bold tabular-nums text-emerald-600 dark:text-emerald-400">
+                {(Number((liveStats as any).totalPeopleAdmitted || 0) + localAdmitted).toLocaleString()}
+              </p>
+              <p className="text-[10px] text-slate-500">
+                / {Number((liveStats as any).totalCapacity || 0).toLocaleString()} {lang === 'ka' ? 'შემოვიდა' : 'in'}
+              </p>
+            </div>
+          )}
+          <Settings2 className={`h-5 w-5 shrink-0 text-slate-400 transition ${settingsOpen ? 'rotate-90 text-indigo-500' : ''}`} />
+        </button>
+        {settingsOpen && (
+          <div className="space-y-3 border-t border-slate-100 p-4 dark:border-slate-800">
+            <div>
+              <label htmlFor="scanner-event" className="mb-1 block text-xs font-medium text-slate-500">
+                {lang === 'ka' ? 'ღონისძიება (შესასვლელი და სია)' : 'Event (gate & guest list)'}
+              </label>
+              <select
+                id="scanner-event"
+                value={selectedEventId}
+                onChange={(e) => setSelectedEventId(e.target.value)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm font-medium dark:border-slate-700 dark:bg-slate-950"
+              >
+                {events.map((ev) => <option key={ev.id} value={ev.id}>{ev.name}</option>)}
+              </select>
+            </div>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <div>
           <label htmlFor="scanner-gate" className="block text-xs font-medium text-slate-500 mb-1">
             {t.scanner.selectGate}
@@ -559,6 +598,14 @@ export const DoorCheckinPage: React.FC = () => {
           )}
         </div>
       </div>
+            <p className="text-[11px] text-slate-500">
+              {lang === 'ka'
+                ? 'ერთი სკანერი ყველა ღონისძიებისთვის — QR თავად ამოიცნობს, რომელ ღონისძიებას ეკუთვნის.'
+                : 'One scanner for every event — each QR knows which event it belongs to.'}
+            </p>
+          </div>
+        )}
+      </div>
 
       {/* Prominent Dual Mode Tabs: QR Scanner | Guest List Search */}
       <div className="grid grid-cols-2 gap-2 p-1.5 rounded-xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
@@ -616,91 +663,9 @@ export const DoorCheckinPage: React.FC = () => {
       {/* TAB 1: QR SCANNER */}
       {activeTab === 'qr' && (
         <div className="space-y-4">
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              {!cameraActive ? (
-                <button
-                  type="button"
-                  onClick={startCamera}
-                  className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 px-4 py-2.5 text-sm font-semibold text-white"
-                >
-                  <Camera className="w-4 h-4" />
-                  <span>{t.scanner.startCamera}</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={stopCamera}
-                  className="inline-flex items-center gap-2 rounded-lg bg-slate-800 hover:bg-slate-700 px-4 py-2.5 text-sm font-semibold text-white"
-                >
-                  <CameraOff className="w-4 h-4" />
-                  <span>{t.scanner.stopCamera}</span>
-                </button>
-              )}
-
-              <div>
-                <input
-                  ref={qrImageInputRef}
-                  type="file"
-                  accept="image/*"
-                  onChange={handleQrFileUpload}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  onClick={() => qrImageInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  <ImageUp className="w-4 h-4" />
-                  <span>{lang === 'ka' ? 'QR სურათის ატვირთვა' : 'Scan QR Image'}</span>
-                </button>
-              </div>
-            </div>
-
-            {cameraError && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-200">
-                {cameraError}
-              </div>
-            )}
-
-            {cameraActive && (
-              <div className="relative rounded-xl overflow-hidden bg-black aspect-video max-h-72 mx-auto">
-                <video ref={videoRef} playsInline muted className="w-full h-full object-cover" />
-                <canvas ref={canvasRef} className="hidden" />
-                <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
-                  <div className="w-48 h-48 border-2 border-white/80 rounded-xl" />
-                </div>
-              </div>
-            )}
-
-            {/* Manual QR Token / Ticket # Entry */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                runVerification(manualCode);
-              }}
-              className="flex flex-col sm:flex-row gap-2"
-            >
-              <input
-                aria-label="QR code or ticket number"
-                value={manualCode}
-                onChange={(e) => setManualCode(e.target.value)}
-                placeholder={t.scanner.manualCodePlaceholder}
-                className="w-full min-w-0 sm:flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-mono"
-              />
-              <button
-                type="submit"
-                disabled={verifying || !manualCode.trim()}
-                className="rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 disabled:opacity-50 px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap shrink-0"
-              >
-                {verifying ? t.common.loading : t.scanner.verifyCode}
-              </button>
-            </form>
-          </div>
-
           {/* Scan Verification Result Card */}
           {scanResult && (
-            <div className={`rounded-xl border-2 p-5 sm:p-6 space-y-4 ${statusTone(scanResult.status).box}`}>
+            <div ref={resultRef} className={`scroll-mt-20 rounded-2xl border-2 p-5 sm:p-6 space-y-4 ${statusTone(scanResult.status).box}`}>
               {(() => {
                 const tone = statusTone(scanResult.status);
                 const Icon = tone.icon;
@@ -814,6 +779,100 @@ export const DoorCheckinPage: React.FC = () => {
               )}
             </div>
           )}
+          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
+            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+              {!cameraActive ? (
+                <button
+                  type="button"
+                  onClick={startCamera}
+                  className="inline-flex h-14 w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 text-base font-bold text-white hover:bg-indigo-700 sm:h-11 sm:w-auto sm:text-sm"
+                >
+                  <Camera className="h-5 w-5" />
+                  <span>{t.scanner.startCamera}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    stopCamera();
+                    try {
+                      localStorage.setItem('ef_scanner_camera', '0');
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="inline-flex items-center gap-2 rounded-lg bg-slate-800 hover:bg-slate-700 px-4 py-2.5 text-sm font-semibold text-white"
+                >
+                  <CameraOff className="w-4 h-4" />
+                  <span>{t.scanner.stopCamera}</span>
+                </button>
+              )}
+
+              <div>
+                <input
+                  ref={qrImageInputRef}
+                  type="file"
+                  accept="image/*"
+                  onChange={handleQrFileUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => qrImageInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ImageUp className="w-4 h-4" />
+                  <span>{lang === 'ka' ? 'QR სურათის ატვირთვა' : 'Scan QR Image'}</span>
+                </button>
+              </div>
+            </div>
+
+            {cameraError && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-200">
+                {cameraError}
+              </div>
+            )}
+
+            {cameraActive && (
+              <div className="relative mx-auto aspect-square w-full max-h-[62vh] overflow-hidden rounded-2xl bg-black sm:aspect-video sm:max-h-80">
+                <video ref={videoRef} playsInline muted autoPlay className="h-full w-full object-cover" />
+                <canvas ref={canvasRef} className="hidden" />
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                  <div className="aspect-square w-[62%] max-w-72 rounded-2xl border-[3px] border-white/85 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
+                </div>
+                {verifying && (
+                  <div className="absolute inset-x-0 bottom-3 text-center text-xs font-semibold text-white/90">
+                    {lang === 'ka' ? 'მოწმდება…' : 'Checking…'}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Manual QR Token / Ticket # Entry */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                runVerification(manualCode);
+              }}
+              className="flex flex-col sm:flex-row gap-2"
+            >
+              <input
+                aria-label="QR code or ticket number"
+                value={manualCode}
+                onChange={(e) => setManualCode(e.target.value)}
+                placeholder={t.scanner.manualCodePlaceholder}
+                className="w-full min-w-0 sm:flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-mono"
+              />
+              <button
+                type="submit"
+                disabled={verifying || !manualCode.trim()}
+                className="rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 disabled:opacity-50 px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap shrink-0"
+              >
+                {verifying ? t.common.loading : t.scanner.verifyCode}
+              </button>
+            </form>
+          </div>
+
         </div>
       )}
 

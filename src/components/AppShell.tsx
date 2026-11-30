@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import {
   BarChart3,
   Calendar,
-  CalendarCheck2,
   History,
   LayoutDashboard,
   LogOut,
@@ -121,9 +120,7 @@ export const AppShell: React.FC<{
     <div className="flex h-full flex-col">
       <div className="flex h-17 items-center justify-between px-4">
         <button type="button" onClick={() => navigate('dashboard')} className="flex items-center gap-3 rounded-xl text-left">
-          <span className="grid h-9 w-9 place-items-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-lg shadow-indigo-600/20">
-            <CalendarCheck2 className="h-4.5 w-4.5" />
-          </span>
+          <img src="icons/icon-192.png" alt="" className="h-9 w-9 shrink-0 rounded-xl" />
           <span>
             <span className="block text-base font-extrabold tracking-tight text-slate-950 dark:text-white">EventFlow</span>
             <span className="block text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">Event OS</span>
@@ -229,7 +226,7 @@ export const AppShell: React.FC<{
 
             <div className="flex shrink-0 items-center gap-2">
               {(can('checkin:scan') || can('checkin:zone_scan')) && activePage !== 'checkin' && !isEventPage && (
-                <button type="button" onClick={() => navigate('checkin')} className="btn-primary px-3 sm:px-4" aria-label={t.nav.checkin}>
+                <button type="button" onClick={() => navigate('checkin')} className="btn-primary hidden px-3 sm:px-4 lg:inline-flex" aria-label={t.nav.checkin}>
                   <QrCode className="h-4 w-4" />
                   <span className="hidden sm:inline">{lang === 'ka' ? 'სკანერი' : 'Scanner'}</span>
                 </button>
@@ -244,8 +241,48 @@ export const AppShell: React.FC<{
           </div>
         </header>
 
-        <main className="mx-auto w-full max-w-[1540px] p-4 sm:p-6 lg:p-8">{children}</main>
+        <main className="mx-auto w-full max-w-[1540px] p-4 pb-28 sm:p-6 sm:pb-28 lg:p-8">{children}</main>
       </div>
+
+      {/* Phone bottom bar: the app is mostly used on phones at the door. */}
+      <nav
+        aria-label="Mobile navigation"
+        className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200/80 bg-white/95 backdrop-blur-xl dark:border-slate-800 dark:bg-slate-950/95 lg:hidden"
+        style={{ paddingBottom: 'env(safe-area-inset-bottom)' }}
+      >
+        <div className="mx-auto grid max-w-md grid-cols-5 items-end px-2">
+          {[
+            { id: 'dashboard' as PageId, label: lang === 'ka' ? 'მთავარი' : 'Home', icon: LayoutDashboard, show: true },
+            { id: 'events' as PageId, label: lang === 'ka' ? 'ივენთები' : 'Events', icon: Calendar, show: can('event:view') },
+            { id: 'checkin' as PageId, label: lang === 'ka' ? 'სკანერი' : 'Scan', icon: QrCode, show: can('checkin:scan') || can('checkin:zone_scan'), primary: true },
+            { id: 'logs' as PageId, label: lang === 'ka' ? 'ჟურნალი' : 'Log', icon: History, show: can('checkin:view_logs') },
+          ].map((item) => {
+            if (!item.show) return <span key={item.id} />;
+            const Icon = item.icon;
+            const active = activePage === item.id || (item.id === 'events' && isEventPage);
+            if (item.primary) {
+              return (
+                <button key={item.id} type="button" onClick={() => navigate(item.id)} aria-label={item.label} className="flex flex-col items-center gap-1 pb-2">
+                  <span className={`-mt-6 grid h-14 w-14 place-items-center rounded-2xl text-white shadow-lg shadow-indigo-600/30 ${active ? 'bg-indigo-700' : 'bg-indigo-600'}`}>
+                    <Icon className="h-6 w-6" />
+                  </span>
+                  <span className={`text-[10px] font-bold ${active ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500'}`}>{item.label}</span>
+                </button>
+              );
+            }
+            return (
+              <button key={item.id} type="button" onClick={() => navigate(item.id)} aria-current={active ? 'page' : undefined} className="flex flex-col items-center gap-1 py-2.5">
+                <Icon className={`h-5 w-5 ${active ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-400'}`} />
+                <span className={`text-[10px] font-semibold ${active ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-500'}`}>{item.label}</span>
+              </button>
+            );
+          })}
+          <button type="button" onClick={() => setMobileNavOpen(true)} className="flex flex-col items-center gap-1 py-2.5">
+            <Menu className="h-5 w-5 text-slate-400" />
+            <span className="text-[10px] font-semibold text-slate-500">{lang === 'ka' ? 'მეტი' : 'More'}</span>
+          </button>
+        </div>
+      </nav>
     </div>
   );
 };

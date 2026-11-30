@@ -441,7 +441,31 @@ export const InvitesPanel: React.FC = () => {
           {regs.length === 0 ? (
             <p className="p-10 text-center text-sm text-slate-500">{L('ჯერ არავინ დარეგისტრირებულა. გააზიარეთ ლინკი.', 'No registrations yet. Share the link.')}</p>
           ) : (
-            <div className="overflow-x-auto">
+            <>
+            {/* Phones: tap a guest to manage */}
+            <ul className="divide-y divide-slate-100 dark:divide-slate-800 sm:hidden">
+              {regs.map((r) => (
+                <li key={r.id}>
+                  <button type="button" onClick={() => openDetail(r.id)} className="flex w-full items-center gap-3 px-4 py-3 text-left">
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[15px] font-semibold">{r.firstName} {r.lastName}</p>
+                      <p className="truncate font-mono text-xs text-slate-500">{r.phoneMasked}</p>
+                    </div>
+                    <div className="shrink-0 text-right">
+                      <p className="font-mono text-sm font-bold tabular-nums">{r.used}/{r.total}</p>
+                      {r.status === 'blocked' ? (
+                        <Pill tone="rose">{L('დაბლოკილი', 'Blocked')}</Pill>
+                      ) : r.total === 0 && r.revoked > 0 ? (
+                        <Pill tone="slate">{L('გაუქმებული', 'Revoked')}</Pill>
+                      ) : (
+                        <Pill tone="emerald">{L('მოქმედი', 'Active')}</Pill>
+                      )}
+                    </div>
+                  </button>
+                </li>
+              ))}
+            </ul>
+            <div className="hidden overflow-x-auto sm:block">
               <table className="w-full text-sm">
                 <thead className="bg-slate-50 text-left text-[11px] uppercase tracking-wider text-slate-500 dark:bg-slate-950/50">
                   <tr>
@@ -481,6 +505,7 @@ export const InvitesPanel: React.FC = () => {
                 </tbody>
               </table>
             </div>
+            </>
           )}
         </section>
       )}
