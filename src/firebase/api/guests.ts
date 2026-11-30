@@ -2,7 +2,7 @@ import { QueryConstraint, WriteBatch, limit, orderBy, runTransaction, where } fr
 import { hasPermission, normalizeSearchText } from '../../lib/domain';
 import { requirePerm } from '../session';
 import { invalidateStats } from '../stats';
-import { C, Row, auditOp, byEvent, commitInChunks, countWhere, db, getMany, getRow, listRows, ref, sumWhere } from '../store';
+import { C, listNewest, searchByToken, Row, auditOp, byEvent, commitInChunks, countWhere, db, getMany, getRow, listRows, ref, sumWhere } from '../store';
 import { ApiError, chunk, firstSearchToken, genId, newQrToken, nowIso, searchTokens, sha256Hex, ticketNumber } from '../util';
 import { assertEventAccess } from './events';
 
@@ -155,7 +155,7 @@ export async function listGuests(eventId: string, params: URLSearchParams) {
     const words = normalizeSearchText(q).split(/\s+/).filter(Boolean);
     const found = new Map<string, Row>();
     if (token) {
-      (await listRows(C.guests, where('event_id', '==', eventId), where('search_tokens', 'array-contains', token), limit(400))).forEach((g) => found.set(g.id, g));
+      (await searchByToken(C.guests, eventId, token, 400)).forEach((g) => found.set(g.id, g));
     }
     // ticket number search
     if (/^[A-Za-z]{2,4}-/.test(q)) {
@@ -178,7 +178,7 @@ export async function listGuests(eventId: string, params: URLSearchParams) {
     if (listId) cons.push(where('guest_list_id', '==', listId));
     if (vipOnly) cons.push(where('is_vip', '==', 1));
     total = await countWhere(C.guests, ...cons);
-    rows = (await listRows(C.guests, ...cons, orderBy('created_at', 'desc'), limit(page * pageSize))).slice((page - 1) * pageSize);
+    rows = (await listNewest(C.guests, cons, 'created_at', page * pageSize)).slice((page - 1) * pageSize);
   }
 
   // join passes, lists, categories for the visible page only

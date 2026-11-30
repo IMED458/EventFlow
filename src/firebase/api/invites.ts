@@ -2,7 +2,7 @@ import { Timestamp, WriteBatch, getDoc, limit, orderBy, runTransaction, where } 
 import { maskPhone, normalizePhone } from '../../lib/phone';
 import { requirePerm } from '../session';
 import { invalidateStats } from '../stats';
-import { C, Row, auditOp, byEvent, commitInChunks, countWhere, db, getMany, getRow, listRows, ref } from '../store';
+import { C, listNewest, searchByToken, Row, auditOp, byEvent, commitInChunks, countWhere, db, getMany, getRow, listRows, ref } from '../store';
 import { ApiError, genId, newQrToken, nowIso, searchTokens, sha256Hex, ticketNumber } from '../util';
 import { assertEventAccess, publicEventInfo } from './events';
 import { qrDataUrl } from './passes';
@@ -366,11 +366,11 @@ export async function listRegistrations(eventId: string, params: URLSearchParams
     regs = r ? [r] : [];
   } else if (q && !all) {
     const token = qLower.split(/\s+/).sort((x, y) => y.length - x.length)[0].slice(0, 20);
-    regs = await listRows(C.registrations, where('event_id', '==', eventId), where('search_tokens', 'array-contains', token), limit(300));
+    regs = await searchByToken(C.registrations, eventId, token, 300);
   } else if (all) {
     regs = await byEvent(C.registrations, eventId);
   } else {
-    regs = await listRows(C.registrations, where('event_id', '==', eventId), orderBy('created_at', 'desc'), limit(Number(params.get('limit') || 200)));
+    regs = await listNewest(C.registrations, [where('event_id', '==', eventId)], 'created_at', Number(params.get('limit') || 200));
   }
   const passMap = await getMany(C.passes, regs.flatMap((r) => r.pass_ids || []));
   const status = params.get('status') || 'all';

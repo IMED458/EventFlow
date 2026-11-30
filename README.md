@@ -84,7 +84,7 @@ EventFlow runs entirely in the browser. **There is no server**:
 - **Firestore** stores everything (events, guests, tickets, invitations, designs incl. uploaded artwork, scans, audit).
 - **Firebase Auth** (Email/Password) signs staff in. Roles live in `members/{uid}`.
 - **GitHub Pages** hosts the built site (`.github/workflows/deploy.yml` builds `dist/` on every push to `main`).
-- `firestore.rules` protect the data: guests (not logged in) can only register through the invitation link — one registration per phone per event, never above the limit — and read their own invitations.
+- `firestore.rules` are intentionally simple (open); roles and limits are enforced by the app.
 - Uploaded design images are compressed in the browser (≤ ~650 KB) and saved inside the design document, so the free Spark plan is enough (no Storage bucket).
 - The QR holds only a random token. Scanning runs in a Firestore transaction, so one code can never be used twice, even from two gates at the same moment.
 

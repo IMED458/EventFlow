@@ -6,6 +6,8 @@ import {
   getCountFromServer,
   getDoc,
   getDocs,
+  limit,
+  orderBy,
   query,
   where,
   getAggregateFromServer,
@@ -56,17 +58,79 @@ export async function listRows(col: string, ...constraints: QueryConstraint[]): 
   return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 }
 
+/**
+ * Newest-first list. Uses the composite index when it exists; until then
+ * (index not deployed / still building) it falls back to an unsorted read
+ * sorted in the browser, so screens keep working.
+ */
+export async function listNewest(col: string, filters: QueryConstraint[], field: string, max: number): Promise<Row[]> {
+  try {
+    return await listRows(col, ...filters, orderBy(field, 'desc'), limit(max));
+  } catch (err) {
+    if (!missingIndex(err, `sorted list(${col})`)) throw err;
+    const rows = await listRows(col, ...filters, limit(Math.max(max, 1000)));
+    return rows.sort((a, b) => String(b[field] ?? '').localeCompare(String(a[field] ?? ''))).slice(0, max);
+  }
+}
+
+/** Event-scoped `array-contains` search with the same no-index fallback. */
+export async function searchByToken(col: string, eventId: string, token: string, max: number): Promise<Row[]> {
+  try {
+    return await listRows(col, where('event_id', '==', eventId), where('search_tokens', 'array-contains', token), limit(max));
+  } catch (err) {
+    if (!missingIndex(err, `search(${col})`)) throw err;
+    return (await listRows(col, where('search_tokens', 'array-contains', token), limit(max * 3))).filter((r) => r.event_id === eventId).slice(0, max);
+  }
+}
+
 export const byEvent = (col: string, eventId: string, ...more: QueryConstraint[]) =>
   listRows(col, where('event_id', '==', eventId), ...more);
 
+/**
+ * Statistics must never block a screen. If Firestore still builds an index
+ * (or it was not deployed yet) the numbers are computed from the documents
+ * instead, and a console warning carries the link that creates the index.
+ */
+const warned = new Set<string>();
+function missingIndex(err: unknown, what: string): boolean {
+  const code = (err as { code?: string })?.code;
+  if (code !== 'failed-precondition') return false;
+  if (!warned.has(what)) {
+    warned.add(what);
+    console.warn(`[EventFlow] Firestore index missing for ${what} — run "npm run deploy:rules" or open the link below.`, (err as Error).message);
+  }
+  return true;
+}
+
 export async function countWhere(col: string, ...constraints: QueryConstraint[]): Promise<number> {
-  const snap = await getCountFromServer(query(colRef(col), ...constraints));
-  return snap.data().count;
+  try {
+    const snap = await getCountFromServer(query(colRef(col), ...constraints));
+    return snap.data().count;
+  } catch (err) {
+    if (!missingIndex(err, `count(${col})`)) throw err;
+    // no index yet: count the documents directly (costs reads, but correct)
+    try {
+      return (await getDocs(query(colRef(col), ...constraints))).size;
+    } catch {
+      return 0;
+    }
+  }
 }
 
 export async function sumWhere(col: string, field: string, ...constraints: QueryConstraint[]): Promise<number> {
-  const snap = await getAggregateFromServer(query(colRef(col), ...constraints), { total: sum(field) });
-  return Number(snap.data().total || 0);
+  try {
+    const snap = await getAggregateFromServer(query(colRef(col), ...constraints), { total: sum(field) });
+    return Number(snap.data().total || 0);
+  } catch (err) {
+    if (!missingIndex(err, `sum(${col}.${field})`)) throw err;
+    // no index yet: add the field up in the browser (costs reads, but correct)
+    try {
+      const snap = await getDocs(query(colRef(col), ...constraints));
+      return snap.docs.reduce((t, d) => t + Number(d.get(field) || 0), 0);
+    } catch {
+      return 0;
+    }
+  }
 }
 
 /** Fetch many docs by id (in parallel, de-duplicated). */

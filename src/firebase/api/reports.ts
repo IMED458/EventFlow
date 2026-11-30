@@ -1,7 +1,7 @@
 import { limit, orderBy, where } from 'firebase/firestore';
 import { requirePerm } from '../session';
 import { fullStats } from '../stats';
-import { C, Row, byEvent, countWhere, getMany, listRows } from '../store';
+import { C, listNewest, Row, byEvent, countWhere, getMany, listRows } from '../store';
 import { assertEventAccess } from './events';
 import { inviteStatsForSummary } from './invites';
 
@@ -14,7 +14,7 @@ export async function summary(eventId: string) {
     inviteStatsForSummary(eventId),
     countWhere(C.guests, ev),
     countWhere(C.guests, ev, where('is_vip', '==', 1)),
-    listRows(C.admissions, ev, orderBy('created_at', 'desc'), limit(40)),
+    listNewest(C.admissions, [ev], 'created_at', 40),
     Promise.all(['INVALID', 'ALREADY_USED', 'REVOKED', 'WRONG_ZONE', 'WRONG_GATE', 'WRONG_EVENT', 'EXPIRED'].map(async (code) => [code, await countWhere(C.scanAttempts, ev, where('result_code', '==', code))] as const)),
   ]);
   // guests on the list who came in = list passes (guest_id set) that were used

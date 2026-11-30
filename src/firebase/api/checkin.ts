@@ -2,7 +2,7 @@ import { QueryConstraint, limit, orderBy, runTransaction, where } from 'firebase
 import { PermissionCode, ScanStatusCode, evaluateScanAccess } from '../../lib/domain';
 import { SessionUser, requirePerm, requireUser } from '../session';
 import { invalidateStats } from '../stats';
-import { C, Row, auditOp, byEvent, commitInChunks, db, getMany, getRow, listRows, ref } from '../store';
+import { C, listNewest, Row, auditOp, byEvent, commitInChunks, db, getMany, getRow, listRows, ref } from '../store';
 import { ApiError, genId, nowIso, safeDocId, sha256Hex } from '../util';
 import { assertEventAccess } from './events';
 import { hasPermission } from '../../lib/domain';
@@ -330,9 +330,9 @@ export async function logs(eventId: string) {
   await assertEventAccess(u, eventId);
   const own: QueryConstraint[] = u.orgRoleCode === 'door_staff' ? [where('operator_user_id', '==', u.id)] : [];
   const [admissions, scanAttempts, zoneLogs] = await Promise.all([
-    listRows(C.admissions, where('event_id', '==', eventId), ...own, orderBy('created_at', 'desc'), limit(300)),
-    listRows(C.scanAttempts, where('event_id', '==', eventId), ...own, orderBy('created_at', 'desc'), limit(200)),
-    listRows(C.zoneLogs, where('event_id', '==', eventId), orderBy('created_at', 'desc'), limit(200)),
+    listNewest(C.admissions, [where('event_id', '==', eventId), ...own], 'created_at', 300),
+    listNewest(C.scanAttempts, [where('event_id', '==', eventId), ...own], 'created_at', 200),
+    listNewest(C.zoneLogs, [where('event_id', '==', eventId)], 'created_at', 200),
   ]);
   return { admissions, scanAttempts, zoneLogs };
 }
@@ -340,7 +340,7 @@ export async function logs(eventId: string) {
 export async function auditLogs(eventId: string) {
   const u = await requirePerm('audit:view');
   await assertEventAccess(u, eventId);
-  const rows = await listRows(C.audit, where('event_id', '==', eventId), orderBy('created_at', 'desc'), limit(300));
+  const rows = await listNewest(C.audit, [where('event_id', '==', eventId)], 'created_at', 300);
   const actors = await getMany(C.members, rows.map((r) => r.actor_user_id));
   return { auditLogs: rows.map((r) => ({ ...r, actor_name: actors.get(r.actor_user_id)?.full_name || null, actor_email: actors.get(r.actor_user_id)?.email || null })) };
 }
