@@ -1,0 +1,6 @@
+{
+  "name": "EventFlow",
+  "description": "ღონისძიებების მართვის, მოსაწვევების დიზაინის, ბილეთების გენერაციისა და შესვლის კონტროლის პლატფორმა",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

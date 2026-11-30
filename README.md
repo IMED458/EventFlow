@@ -1,11 +1,102 @@
-<div align="center">
+# EventFlow
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+EventFlow is a production-ready **Event Management, Guest List, Invitation Design Studio, Ticketing, QR Generation, and Door Access Control** web application designed with **Georgian (`ქართული`)** as the primary interface language and **English (`ENG`)** as a full secondary language.
 
-  <h1>Built with AI Studio</h2>
+Built with React, TypeScript, Tailwind CSS, Express, and persistent SQLite (`node:sqlite` with WAL mode and `BEGIN IMMEDIATE` ACID transactions).
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+---
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+## Core Modules
 
-</div>
+1. **Authentication & RBAC (8 Roles)**
+   - Email/password login (`bcrypt` password hashes, HTTP-only HMAC-signed session tokens, logout, password reset flow, and initial admin setup when empty).
+   - Server-enforced Role-Based Access Control across 8 roles: `super_admin`, `org_admin`, `event_manager`, `ticket_manager`, `door_supervisor`, `door_staff`, `vip_staff`, and `analyst`.
+2. **Organizations & Events**
+   - Multi-organization scoping, event creation & lifecycle (`draft`, `published`, `active`, `completed`, `cancelled`, `archived`), capacity enforcement, entry gates, and restricted access zones (`VIP Lounge`, `Backstage`).
+3. **Ticket Categories & Inventory**
+   - Category allocation tracking against total event capacity, single-use vs. multi-admission group passes, re-entry rules, and zone privileges.
+4. **Passes & Cryptographic QR Credentials**
+   - Batch pass generation and individual guest pass issuance.
+   - QR codes encode an encrypted & HMAC-SHA256-signed `EF1.*` token paired with a human-readable pass code (`EF-SF-1001`) so codes cannot be guessed or forged.
+5. **Guest Lists & CSV/XLSX Import/Export**
+   - Supports name-only guests (phone/email/company/notes optional), multi-guest capacities, search indexed for both Georgian and Latin text, downloadable XLSX template, CSV/XLSX import, and full CSV/XLSX export.
+6. **Invitation Design Studio & Gallery**
+   - Interactive canvas editor with drag/resize fields (`guestName`, `categoryName`, `eventName`, `eventDate`, `venue`, `guestCount`, `qrCode`, `passCode`, `customNote`), custom background uploads (`PNG`, `JPG`, `WEBP`), typography/color/QR controls, and preset framing (`4:5`, `A5`, `1:1`).
+   - Bulk export to high-resolution **PNG**, print-ready **PDF**, and **ZIP** archives.
+7. **Mobile-First Door Check-in & VIP Zone Control**
+   - Dual-mode door interface: **QR Scanner** (`jsQR` live camera scanning + manual code fallback) and **Guest List Search** (name/phone/code lookup + partial group admission, e.g., admitting 2 of 4 guests).
+   - Concurrency-safe `BEGIN IMMEDIATE` transactions with idempotency keys, live SSE attendance stream (`/api/events/:eventId/stream`), and restricted VIP/Backstage checkpoint logging that does not double-count main event attendance.
+8. **Logs, Supervisor Reversals, Reports & Settings**
+   - Filterable scan logs, entry logs, and audit history.
+   - Door Supervisor admission reversal (`POST /api/checkins/:entryId/reverse`) with mandatory reason and capacity restoration.
+   - Real-time category breakdown, hourly arrival chart, gate throughput, CSV/XLSX reporting, Light/Dark theme, and `KA` / `EN` language switch.
+
+---
+
+## Quick Start (Local Development)
+
+### Prerequisites
+- **Node.js 22+** (uses built-in `node:sqlite` `DatabaseSync`)
+- npm
+
+### Installation & Setup
+
+1. Install dependencies:
+   ```bash
+   npm install
+   ```
+
+2. Configure environment variables (copy `.env.example` to `.env` if running outside AI Studio):
+   ```bash
+   cp .env.example .env
+   ```
+   Key variables:
+   - `PORT` (default `3000`)
+   - `SQLITE_DB_PATH` (default `./data/eventflow.db`)
+   - `SESSION_SECRET` (random 32+ char secret in production)
+   - `QR_ENCRYPTION_KEY` (32-byte key/secret for AES-256-GCM + HMAC-SHA256 pass tokens)
+   - `ENABLE_DEMO_SEED` (`true` in development/preview, set to `false` in production)
+
+3. Start the full-stack development server (Express API + Vite frontend on port `3000`):
+   ```bash
+   npm run dev
+   ```
+
+4. Run automated unit & integration tests:
+   ```bash
+   npm test
+   ```
+
+5. Build and start for production:
+   ```bash
+   npm run build
+   npm start
+   ```
+
+---
+
+## Development Demo Accounts
+
+When `NODE_ENV !== "production"` and `ENABLE_DEMO_SEED !== "false"`, the database seeds **Tbilisi Live Productions**, **SUMMER FESTIVAL 2027**, **TBILISI TECH SUMMIT 2027**, sample gates/zones, invitation templates, and sample Georgian/English guests.
+
+Password for all seeded demo accounts: `EventFlow2027!`
+
+- **Super Admin**: `admin@eventflow.ge`
+- **Organization Admin**: `org@eventflow.ge`
+- **Event Manager**: `manager@eventflow.ge`
+- **Ticket / Invitation Manager**: `tickets@eventflow.ge`
+- **Door Supervisor**: `supervisor@eventflow.ge`
+- **Door Staff**: `door@eventflow.ge`
+- **VIP / Backstage Staff**: `vip@eventflow.ge`
+- **Analyst (Read-Only)**: `analyst@eventflow.ge`
+
+Quick-login helper buttons on the login screen are automatically hidden when `NODE_ENV=production` or `ENABLE_DEMO_SEED=false`.
+
+---
+
+## Architecture & Production Notes
+
+- **Database**: Local persistent SQLite (`./data/eventflow.db`) using WAL journaling, foreign keys enabled, and normalized schema in `/migrations/001_init.sql`. For multi-instance horizontal scaling across separate containers, the repository/service layer in `/src/server/services/` can be pointed to a managed PostgreSQL instance using the same relational table design.
+- **Email / Password Reset**: No external SMTP provider is bundled in this MVP. In non-production mode, requesting a password reset returns a single-use reset token preview in the API response so flows can be tested end-to-end without external mail infrastructure.
+- **Invitation Backgrounds**: The studio canvas directly accepts `PNG`, `JPG`, and `WEBP` artwork uploads (`<= 5MB`).
+- **Offline Tolerance**: Door check-in uses online server-authoritative transactions with client idempotency keys (`idempotencyKey`) to prevent duplicate admissions on flaky mobile networks; offline multi-device conflict resolution without connectivity is out of scope for this MVP.
