@@ -278,6 +278,12 @@ export async function issuePasses(eventId: string, categoryId: string, count: nu
   const docs: Array<{ id: string; data: Row }> = [];
   for (let i = 0; i < count; i++) docs.push({ id: genId('pass'), data: await build(cat, i) });
 
+  // "Invites"-style categories have no limit: just write the passes.
+  if (cat.unlimited === true) {
+    await commitInChunks(docs.map((d) => (b: WriteBatch) => b.set(ref(C.passes, d.id), d.data)));
+    invalidateStats(eventId);
+    return docs.map((d) => ({ id: d.id, ...d.data }) as Row);
+  }
   const active = await countWhere(C.passes, where('category_id', '==', categoryId), where('status', '==', 'active'));
   const remaining = Math.max(0, Number(cat.total_quantity) - active);
   if (count > remaining) {
@@ -298,6 +304,23 @@ export async function issuePasses(eventId: string, categoryId: string, count: nu
   invalidateStats(eventId);
   void actorId;
   return docs.map((d) => ({ id: d.id, ...d.data }) as Row);
+}
+
+/** The unlimited "Invites" ticket type (no quantity limit), created on first use. */
+export async function ensureInvitesCategory(eventId: string): Promise<string> {
+  const existing = (await byEvent(C.categories, eventId)).find((c) => c.unlimited === true);
+  if (existing) return existing.id;
+  const id = genId('cat');
+  const zones = await byEvent(C.zones, eventId);
+  const gates = await byEvent(C.gates, eventId);
+  const main = zones.find((z) => Number(z.is_restricted) === 0);
+  await commitInChunks([(b) => b.set(ref(C.categories, id), {
+    event_id: eventId, name: 'Invites', color: '#0EA5E9', description: 'ინვაითები — რაოდენობის შეზღუდვის გარეშე',
+    total_quantity: 1_000_000, issued_quantity: 0, price_gel: 0, max_admissions_per_pass: 1, allow_reentry: 0,
+    valid_from: null, valid_until: null, allowed_gate_ids_json: JSON.stringify(gates.filter((g) => g.gate_type === 'main').map((g) => g.id)),
+    allowed_zone_ids_json: JSON.stringify(main ? [main.id] : []), template_id: null, is_active: 1, unlimited: true, created_at: nowIso(),
+  })]);
+  return id;
 }
 
 export async function createGuest(eventId: string, body: Row) {

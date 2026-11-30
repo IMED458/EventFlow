@@ -70,7 +70,7 @@ on('PATCH', '/events/:id/guests/:gid', (m, b) => guests.patchGuest(m[1], m[2], b
 on('DELETE', '/events/:id/guests/:gid', (m) => guests.deleteGuests(m[1], [m[2]]));
 
 // passes & designs
-on('GET', '/events/:id/passes', (m) => passes.listPasses(m[1]));
+on('GET', '/events/:id/passes', (m, _b, p) => passes.listPasses(m[1], p));
 on('POST', '/events/:id/passes/batch', (m, b) => passes.issueBatch(m[1], b));
 on('POST', '/events/:id/passes/issue-bundle', (m, b) => passes.issueBundle(m[1], b));
 on('POST', '/events/:id/passes/bulk-qr', (m, b) => passes.bulkQr(m[1], b));
@@ -88,6 +88,7 @@ on('POST', '/events/:id/invitation-artifacts', (m, b) => passes.recordArtifacts(
 // check-in
 on('POST', '/checkin/verify', (_m, b) => checkin.verify(b));
 on('POST', '/checkin/admit', (_m, b) => checkin.admit(b));
+on('POST', '/checkin/scan', (_m, b) => checkin.scanAndAdmit(b));
 on('POST', '/events/:id/checkin/verify', (m, b) => checkin.verify({ ...b, hintEventId: m[1] }));
 on('POST', '/events/:id/checkin/admit', (_m, b) => checkin.admit(b));
 on('POST', '/events/:id/checkin/manual-guest', (m, b) => checkin.manualGuest(m[1], b));

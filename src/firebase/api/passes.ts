@@ -5,7 +5,7 @@ import { invalidateStats } from '../stats';
 import { C, Row, auditOp, byEvent, commitInChunks, getMany, getRow, listRows, ref } from '../store';
 import { ApiError, genId, newQrToken, nowIso, searchTokens, sha256Hex } from '../util';
 import { assertEventAccess, presetTemplateOps } from './events';
-import { issuePasses, newPassDoc } from './guests';
+import { ensureInvitesCategory, issuePasses, newPassDoc } from './guests';
 
 export const qrDataUrl = (token: string, width = 512) =>
   QRCode.toDataURL(token, { errorCorrectionLevel: 'H', margin: 2, width, color: { dark: '#000000', light: '#FFFFFF' } });
@@ -37,9 +37,16 @@ async function decoratePasses(rows: Row[]) {
   });
 }
 
-export async function listPasses(eventId: string) {
+export async function listPasses(eventId: string, params?: URLSearchParams) {
   const u = await requirePerm('pass:view');
   await assertEventAccess(u, eventId);
+  // ?ids=active → every active pass id (for "download all"); no joins
+  if (params?.get('ids') === 'active') {
+    const cons = [where('status', '==', 'active')];
+    if (params.get('categoryId')) cons.push(where('category_id', '==', String(params.get('categoryId'))));
+    const rows = await byEvent(C.passes, eventId, ...cons);
+    return { ids: rows.sort((a, b) => String(a.ticket_number).localeCompare(String(b.ticket_number))).map((r) => r.id) };
+  }
   const rows = (await byEvent(C.passes, eventId, limit(1500)))
     .sort((a, b) => String(b.issued_at).localeCompare(String(a.issued_at)))
     .slice(0, 500);
@@ -50,7 +57,8 @@ export async function issueBatch(eventId: string, body: Row) {
   const u = await requirePerm('pass:issue');
   await assertEventAccess(u, eventId);
   const qty = Math.floor(Number(body.quantity));
-  if (!body.categoryId || !(qty >= 1 && qty <= 2000)) throw new ApiError(400, 'VALIDATION', 'არასწორი ბილეთების პარტიის პარამეტრები');
+  if (body.categoryId === '__invites__') body.categoryId = await ensureInvitesCategory(eventId);
+  if (!body.categoryId || !(qty >= 1 && qty <= 5000)) throw new ApiError(400, 'VALIDATION', 'რაოდენობა 1-დან 5000-მდე (ერთ პარტიაში)');
   const guestIds: string[] = Array.isArray(body.guestIds) ? body.guestIds : [];
   const guests = await getMany(C.guests, guestIds);
   const created = await issuePasses(eventId, String(body.categoryId), qty, async (cat, i) => {

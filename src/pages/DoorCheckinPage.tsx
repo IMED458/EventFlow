@@ -37,6 +37,70 @@ function playTone(type: 'success' | 'error') {
   }
 }
 
+/** Full-size verdict over the camera: green = entry confirmed, red = refused. */
+const ScanFlash: React.FC<{
+  flash: Record<string, any> | null;
+  lang: string;
+  onReentry: (passId: string) => void;
+  onClose: () => void;
+}> = ({ flash, lang, onReentry, onClose }) => {
+  if (!flash) return null;
+  const L = (ka: string, en: string) => (lang === 'ka' ? ka : en);
+  if (flash.status === 'CHECKING') {
+    return (
+      <div className="absolute inset-0 grid place-items-center bg-black/35">
+        <div className="h-14 w-14 animate-spin rounded-full border-4 border-white/30 border-t-white" />
+      </div>
+    );
+  }
+  const ok = Boolean(flash.admitted);
+  const title = ok
+    ? L('შესვლა დადასტურებულია', 'Entry confirmed')
+    : flash.status === 'ALREADY_USED'
+      ? L('უკვე გამოყენებულია', 'Already used')
+      : flash.status === 'REVOKED'
+        ? L('გაუქმებულია', 'Cancelled')
+        : flash.status === 'WRONG_ZONE' || flash.status === 'WRONG_GATE'
+          ? L('აქ შესვლა არ შეიძლება', 'Not allowed here')
+          : flash.status === 'EXPIRED'
+            ? L('ვადაგასულია', 'Expired')
+            : flash.status === 'ERROR'
+              ? L('შეცდომა', 'Error')
+              : L('არავალიდური კოდი', 'Invalid code');
+  return (
+    <button
+      type="button"
+      onClick={onClose}
+      className={`absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center text-white ${ok ? 'bg-emerald-600/95' : 'bg-red-600/95'}`}
+    >
+      {ok ? <CheckCircle2 className="h-24 w-24" strokeWidth={2.2} /> : <XCircle className="h-24 w-24" strokeWidth={2.2} />}
+      <span className="text-3xl font-black leading-tight sm:text-4xl">{title}</span>
+      {flash.pass?.guestName && <span className="text-xl font-bold">{flash.pass.guestName}</span>}
+      {flash.pass && (
+        <span className="text-sm font-semibold opacity-90">
+          {flash.pass.categoryName} · {flash.pass.ticketNumber}
+          {flash.pass.allowedAdmissions > 1 ? ` · ${flash.pass.usedAdmissions}/${flash.pass.allowedAdmissions}` : ''}
+        </span>
+      )}
+      {!ok && <span className="max-w-xs text-sm opacity-90">{lang === 'ka' ? flash.messageKa : flash.messageEn}</span>}
+      {flash.event?.name && <span className="text-xs opacity-80">{flash.event.name}</span>}
+      {!ok && flash.canReenter && flash.pass?.id && (
+        <span
+          role="button"
+          tabIndex={0}
+          onClick={(e) => {
+            e.stopPropagation();
+            onReentry(flash.pass.id);
+          }}
+          className="mt-2 rounded-xl bg-white px-5 py-3 text-sm font-bold text-red-700"
+        >
+          {L('ხელახალი შესვლის დაშვება', 'Allow re-entry')}
+        </span>
+      )}
+    </button>
+  );
+};
+
 export const DoorCheckinPage: React.FC = () => {
   const {
     user,
@@ -184,132 +248,94 @@ export const DoorCheckinPage: React.FC = () => {
     return () => stopCamera();
   }, [stopCamera]);
 
-  // Bring the verdict into view on small screens.
-  useEffect(() => {
-    if (scanResult) resultRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }, [scanResult]);
+  // ── fast continuous scanner ───────────────────────────────────────────
+  // One request per code: find + check + record the entry. The verdict is drawn
+  // on top of the camera, the camera never stops, and the next code is read as
+  // soon as the previous answer arrives.
+  const busyRef = useRef(false);
+  const lastCodeRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
+  const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [flash, setFlash] = useState<Record<string, any> | null>(null);
+  const [scanCount, setScanCount] = useState(0);
 
-  const handleConfirmAdmit = useCallback(
-    async (passId: string, count: number, idempKey: string, isReentry = false) => {
-      if (admitting) return;
+  const scanCode = useCallback(
+    async (raw: string, opts: { reentry?: boolean; passId?: string } = {}) => {
+      const code = raw.trim();
+      if (!code || busyRef.current) return;
       if (!online) {
         showToast(t.common.offline, 'error');
         return;
       }
-      setAdmitting(true);
-      try {
-        // Universal scanner: the server finds the pass's event itself.
-        const res = await apiFetch<{ zoneOnly?: boolean }>(`/checkin/admit`, {
-          method: 'POST',
-          body: JSON.stringify({
-            passId,
-            gateId: selectedGateId || null,
-            zoneId: isZoneCheckpoint ? selectedZoneId || null : null,
-            method: 'qr',
-            peopleCount: count,
-            idempotencyKey: idempKey,
-            isZoneCheckpoint,
-            isReentry,
-            zoneDirection,
-          }),
-        });
-        playTone('success');
-        navigator.vibrate?.(80);
-        setConfirmedBanner(
-          res.zoneOnly
-            ? t.scanner.zoneAccessGranted
-            : `${t.scanner.entryConfirmed} (+${count})`
-        );
-        setScanResult(null);
-        setManualCode('');
-        setLocalAdmitted((n) => n + (res.zoneOnly ? 0 : count));
-        loadRecentLogsSoon();
-      } catch (err) {
-        playTone('error');
-        navigator.vibrate?.([120, 60, 120]);
-        showToast(err instanceof Error ? err.message : 'შესვლის დადასტურება ვერ მოხერხდა', 'error');
-      } finally {
-        setAdmitting(false);
-      }
-    },
-    [
-      selectedEventId,
-      admitting,
-      online,
-      apiFetch,
-      selectedGateId,
-      selectedZoneId,
-      isZoneCheckpoint,
-      zoneDirection,
-      t,
-      showToast,
-      loadRecentLogs,
-      refreshEventContext,
-    ]
-  );
-
-  const runVerification = useCallback(
-    async (code: string) => {
-      if (!code.trim() || verifying) return;
-      if (!online) {
-        showToast(t.common.offline, 'error');
-        return;
-      }
+      busyRef.current = true;
       setVerifying(true);
-      setConfirmedBanner('');
-      const newIdemp = `idemp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      setCurrentIdempKey(newIdemp);
-
+      if (flashTimer.current) clearTimeout(flashTimer.current);
+      setFlash({ status: 'CHECKING' });
       try {
-        const res = await apiFetch<Record<string, any>>(`/checkin/verify`, {
-          method: 'POST',
-          body: JSON.stringify({
-            code: code.trim(),
-            hintEventId: selectedEventId || null,
-            gateId: selectedGateId || null,
-            zoneId: isZoneCheckpoint ? selectedZoneId || null : null,
-            isZoneCheckpoint,
-          }),
-        });
-        setScanResult(res);
-        setPeopleCount(1);
-
-        if (res.canAdmit) {
+        let res: Record<string, any>;
+        if (opts.reentry && opts.passId) {
+          await apiFetch('/checkin/admit', {
+            method: 'POST',
+            body: JSON.stringify({ passId: opts.passId, gateId: selectedGateId || null, method: 'qr', peopleCount: 1, isReentry: true, idempotencyKey: `re_${opts.passId}_${Date.now()}` }),
+          });
+          res = { ...(flash || {}), status: 'ADMITTED', admitted: true, messageKa: 'ხელახალი შესვლა დადასტურებულია', messageEn: 'Re-entry confirmed' };
+        } else {
+          res = await apiFetch<Record<string, any>>('/checkin/scan', {
+            method: 'POST',
+            body: JSON.stringify({
+              code,
+              gateId: selectedGateId || null,
+              zoneId: isZoneCheckpoint ? selectedZoneId || null : null,
+              isZoneCheckpoint,
+              zoneDirection,
+              hintEventId: selectedEventId || null,
+            }),
+          });
+        }
+        setFlash({ ...res, code });
+        if (res.admitted) {
           playTone('success');
-          if (autoAdmit && res.pass?.id && (res.pass?.remainingAdmissions === 1 || isZoneCheckpoint)) {
-            await handleConfirmAdmit(res.pass.id, 1, newIdemp, false);
-          }
+          navigator.vibrate?.(90);
+          if (!res.zoneOnly) setLocalAdmitted((n) => n + 1);
+          setScanCount((n) => n + 1);
+          loadRecentLogsSoon();
         } else {
           playTone('error');
-          navigator.vibrate?.([120, 60, 120]);
+          navigator.vibrate?.([140, 70, 140]);
         }
+        flashTimer.current = setTimeout(() => setFlash(null), res.admitted ? 2200 : res.canReenter ? 6000 : 3500);
       } catch (err) {
         playTone('error');
-        showToast(err instanceof Error ? err.message : 'შემოწმება ვერ მოხერხდა', 'error');
+        navigator.vibrate?.([140, 70, 140]);
+        setFlash({ status: 'ERROR', admitted: false, messageKa: err instanceof Error ? err.message : 'შეცდომა', messageEn: err instanceof Error ? err.message : 'Error', code });
+        flashTimer.current = setTimeout(() => setFlash(null), 3500);
       } finally {
+        busyRef.current = false;
         setVerifying(false);
+        setManualCode('');
       }
     },
-    [
-      selectedEventId,
-      verifying,
-      online,
-      apiFetch,
-      selectedGateId,
-      selectedZoneId,
-      isZoneCheckpoint,
-      autoAdmit,
-      handleConfirmAdmit,
-      showToast,
-      t,
-    ]
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [online, apiFetch, selectedGateId, selectedZoneId, isZoneCheckpoint, zoneDirection, selectedEventId, t, showToast, loadRecentLogsSoon]
   );
+  // the camera loop always calls the latest version
+  const scanCodeRef = useRef(scanCode);
+  scanCodeRef.current = scanCode;
+
+  const onDecoded = (data: string) => {
+    const now = Date.now();
+    // the same code still in front of the camera: ignore for 4 s; a new code is read at once
+    if (data === lastCodeRef.current.code && now - lastCodeRef.current.at < 4000) return;
+    if (busyRef.current) return;
+    lastCodeRef.current = { code: data, at: now };
+    scanCodeRef.current(data);
+  };
 
   const startCamera = async () => {
     setCameraError('');
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: 'environment' } },
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false,
       });
       streamRef.current = stream;
       setCameraActive(true);
@@ -323,45 +349,60 @@ export const DoorCheckinPage: React.FC = () => {
           videoRef.current.srcObject = stream;
           videoRef.current.play().catch(() => {});
         }
-      }, 50);
+      }, 30);
 
-      const scanFrame = () => {
+      // Native detector (Android Chrome, newer iOS) is much faster; jsQR is the fallback.
+      const Detector = (window as any).BarcodeDetector;
+      let detector: any = null;
+      if (Detector) {
+        try {
+          const formats: string[] = await Detector.getSupportedFormats?.();
+          if (!formats || formats.includes('qr_code')) detector = new Detector({ formats: ['qr_code'] });
+        } catch {
+          detector = null;
+        }
+      }
+
+      let decoding = false;
+      const scanFrame = async () => {
         const video = videoRef.current;
         const canvas = canvasRef.current;
         const nowTs = performance.now();
-        // Decode ~8 times a second on a downscaled frame: fast enough at the door,
-        // light enough that phones don't heat up or drain the battery.
-        if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA && nowTs - lastDecodeRef.current > 120) {
+        if (!decoding && !busyRef.current && video && video.readyState >= video.HAVE_CURRENT_DATA && nowTs - lastDecodeRef.current > 90) {
           lastDecodeRef.current = nowTs;
-          const scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight));
-          canvas.width = Math.round(video.videoWidth * scale);
-          canvas.height = Math.round(video.videoHeight * scale);
-          const ctx = canvas.getContext('2d', { willReadFrequently: true });
-          if (ctx) {
-            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-            const decoded = jsQR(imgData.data, imgData.width, imgData.height, {
-              inversionAttempts: 'dontInvert',
-            });
-            if (decoded?.data) {
-              const now = Date.now();
-              if (
-                decoded.data !== lastScannedCodeRef.current.code ||
-                now - lastScannedCodeRef.current.at > 3000
-              ) {
-                lastScannedCodeRef.current = { code: decoded.data, at: now };
-                setManualCode(decoded.data);
-                runVerification(decoded.data);
+          decoding = true;
+          try {
+            if (detector) {
+              const codes = await detector.detect(video);
+              if (codes?.[0]?.rawValue) onDecoded(codes[0].rawValue);
+            } else if (canvas) {
+              // decode the centre square (where the frame is), downscaled — fast on phones
+              const vw = video.videoWidth;
+              const vh = video.videoHeight;
+              const side = Math.min(vw, vh) * 0.8;
+              const sx = (vw - side) / 2;
+              const sy = (vh - side) / 2;
+              const target = Math.min(560, side);
+              canvas.width = target;
+              canvas.height = target;
+              const ctx = canvas.getContext('2d', { willReadFrequently: true });
+              if (ctx) {
+                ctx.drawImage(video, sx, sy, side, side, 0, 0, target, target);
+                const img = ctx.getImageData(0, 0, target, target);
+                const decoded = jsQR(img.data, target, target, { inversionAttempts: 'dontInvert' });
+                if (decoded?.data) onDecoded(decoded.data);
               }
             }
+          } catch {
+            // a bad frame — try the next one
+          } finally {
+            decoding = false;
           }
         }
-        if (streamRef.current) {
-          rafRef.current = requestAnimationFrame(scanFrame);
-        }
+        if (streamRef.current) rafRef.current = requestAnimationFrame(scanFrame);
       };
       rafRef.current = requestAnimationFrame(scanFrame);
-    } catch (err) {
+    } catch {
       setCameraError(
         lang === 'ka'
           ? 'კამერაზე წვდომა უარყოფილია ან კამერა მიუწვდომელია. შეგიძლიათ ატვირთოთ QR სურათი ან შეიყვანოთ კოდი.'
@@ -398,8 +439,7 @@ export const DoorCheckinPage: React.FC = () => {
           const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
           const decoded = jsQR(data.data, data.width, data.height);
           if (decoded?.data) {
-            setManualCode(decoded.data);
-            runVerification(decoded.data);
+            scanCodeRef.current(decoded.data);
           } else {
             showToast(lang === 'ka' ? 'სურათში QR კოდი ვერ ამოიცნო' : 'No QR code detected in image', 'warning');
           }
@@ -587,14 +627,7 @@ export const DoorCheckinPage: React.FC = () => {
               </button>
             </div>
           ) : (
-            <label className="inline-flex items-center gap-2 text-slate-500 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={autoAdmit}
-                onChange={(e) => setAutoAdmit(e.target.checked)}
-              />
-              <span>{t.scanner.autoAdmit}</span>
-            </label>
+<span className="text-slate-500">{lang === 'ka' ? 'შესვლა დასკანერებისთანავე ავტომატურად დასტურდება' : 'Entry is confirmed automatically on scan'}</span>
           )}
         </div>
       </div>
@@ -640,157 +673,24 @@ export const DoorCheckinPage: React.FC = () => {
         )}
       </div>
 
-      {/* Confirmed Banner */}
-      {confirmedBanner && (
-        <div
-          role="status"
-          className="rounded-xl border-2 border-emerald-500 bg-emerald-600 text-white p-5 flex items-center justify-between shadow-lg"
-        >
-          <div className="flex items-center gap-3">
-            <CheckCircle2 className="w-7 h-7 shrink-0" />
-            <span className="text-lg font-bold">{confirmedBanner}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setConfirmedBanner('')}
-            className="rounded-lg bg-white/20 hover:bg-white/30 px-3 py-1.5 text-xs font-semibold"
-          >
-            {t.scanner.scanNext}
-          </button>
-        </div>
-      )}
-
-      {/* TAB 1: QR SCANNER */}
+      {/* TAB 1: QR SCANNER — camera stays on, verdict is drawn over it */}
       {activeTab === 'qr' && (
-        <div className="space-y-4">
-          {/* Scan Verification Result Card */}
-          {scanResult && (
-            <div ref={resultRef} className={`scroll-mt-20 rounded-2xl border-2 p-5 sm:p-6 space-y-4 ${statusTone(scanResult.status).box}`}>
-              {(() => {
-                const tone = statusTone(scanResult.status);
-                const Icon = tone.icon;
-                return (
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <Icon className="w-8 h-8 shrink-0" />
-                      <div className="min-w-0">
-                        <h3 className="text-lg sm:text-xl font-bold">{tone.title}</h3>
-                        <p className="text-sm opacity-90">{lang === 'ka' ? scanResult.messageKa : scanResult.messageEn}</p>
-                      </div>
-                    </div>
-                    {scanResult.pass?.ticketNumber && (
-                      <span className="font-mono text-xs font-semibold px-2.5 py-1 rounded bg-white/60 dark:bg-black/30 whitespace-nowrap shrink-0">
-                        {scanResult.pass.ticketNumber}
-                      </span>
-                    )}
+        <div className="space-y-3">
+          <div className="relative overflow-hidden rounded-2xl bg-slate-950">
+            {cameraActive ? (
+              <div className="relative mx-auto aspect-[3/4] w-full max-h-[68vh] sm:aspect-video sm:max-h-[60vh]">
+                <video ref={videoRef} playsInline muted autoPlay className="h-full w-full object-cover" />
+                <canvas ref={canvasRef} className="hidden" />
+                {!flash && (
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
+                    <div className="aspect-square w-[70%] max-w-80 rounded-3xl border-[3px] border-white/90 shadow-[0_0_0_9999px_rgba(0,0,0,0.38)]" />
                   </div>
-                );
-              })()}
-
-              {scanResult.event?.name && (
-                <p className="text-xs font-semibold opacity-80">
-                  {lang === 'ka' ? 'ღონისძიება' : 'Event'}: <span className="font-bold">{scanResult.event.name}</span>
-                </p>
-              )}
-
-              {scanResult.pass && (
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-black/10 dark:border-white/10 text-sm">
-                  <div>
-                    <span className="text-xs opacity-75 block">{lang === 'ka' ? 'სტუმარი' : 'Guest'}</span>
-                    <span className="font-bold">{scanResult.pass.guestName || 'უსახელო ბილეთი'}</span>
-                  </div>
-                  <div>
-                    <span className="text-xs opacity-75 block">{lang === 'ka' ? 'კატეგორია' : 'Category'}</span>
-                    <span className="font-bold">{scanResult.pass.categoryName}</span>
-                  </div>
-                  <div>
-                    <span className="text-xs opacity-75 block">{t.scanner.remaining}</span>
-                    <span className="font-mono font-bold tabular-nums">
-                      {scanResult.pass.remainingAdmissions} / {scanResult.pass.allowedAdmissions}
-                    </span>
-                  </div>
-                  <div>
-                    <span className="text-xs opacity-75 block">{lang === 'ka' ? 'ბოლო შესვლა' : 'Last Entry'}</span>
-                    <span className="text-xs font-medium">
-                      {scanResult.pass.lastEntryAt
-                        ? `${new Date(scanResult.pass.lastEntryAt).toLocaleTimeString('en-GB')} · ${scanResult.pass.lastEntryGate || ''}`
-                        : '—'}
-                    </span>
-                  </div>
+                )}
+                <ScanFlash flash={flash} lang={lang} onReentry={(id) => scanCode('reentry', { reentry: true, passId: id })} onClose={() => setFlash(null)} />
+                <div className="absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/60 to-transparent px-4 py-3 text-xs font-semibold text-white">
+                  <span>{lang === 'ka' ? 'მიმართეთ QR კოდს' : 'Point at a QR code'}</span>
+                  <span className="tabular-nums">✓ {scanCount}</span>
                 </div>
-              )}
-
-              {scanResult.canAdmit && scanResult.pass && (
-                <div className="pt-3 border-t border-black/10 dark:border-white/10 space-y-4">
-                  {!isZoneCheckpoint && scanResult.pass.remainingAdmissions > 1 && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 bg-white/70 dark:bg-black/25 rounded-lg p-3">
-                      <span className="text-sm font-semibold">{t.scanner.howManyEntering}</span>
-                      <div className="flex items-center gap-3">
-                        <button
-                          type="button"
-                          aria-label="Decrease count"
-                          onClick={() => setPeopleCount((c) => Math.max(1, c - 1))}
-                          className="w-10 h-10 rounded-lg border border-slate-300 bg-white dark:bg-slate-800 flex items-center justify-center"
-                        >
-                          <Minus className="w-4 h-4" />
-                        </button>
-                        <span className="text-xl font-mono font-bold w-8 text-center tabular-nums">{peopleCount}</span>
-                        <button
-                          type="button"
-                          aria-label="Increase count"
-                          onClick={() =>
-                            setPeopleCount((c) => Math.min(scanResult.pass.remainingAdmissions, c + 1))
-                          }
-                          className="w-10 h-10 rounded-lg border border-slate-300 bg-white dark:bg-slate-800 flex items-center justify-center"
-                        >
-                          <Plus className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={admitting}
-                    onClick={() =>
-                      handleConfirmAdmit(scanResult.pass.id, peopleCount, currentIdempKey, false)
-                    }
-                    className="w-full py-3.5 px-6 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-base shadow transition-colors"
-                  >
-                    {admitting
-                      ? t.common.loading
-                      : isZoneCheckpoint
-                        ? `${lang === 'ka' ? 'ზონაში დაშვების დადასტურება' : 'Confirm Zone Access'}`
-                        : `${t.scanner.confirmEntry} (${peopleCount})`}
-                  </button>
-                </div>
-              )}
-
-              {!scanResult.canAdmit && scanResult.canReenter && scanResult.pass && !isZoneCheckpoint && (
-                <button
-                  type="button"
-                  disabled={admitting}
-                  onClick={() => handleConfirmAdmit(scanResult.pass.id, 1, currentIdempKey, true)}
-                  className="w-full inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-sm"
-                >
-                  <RotateCcw className="w-4 h-4" />
-                  <span>{lang === 'ka' ? 'ხელახალი შესვლის დადასტურება (Re-entry)' : 'Confirm Re-entry'}</span>
-                </button>
-              )}
-            </div>
-          )}
-          <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4">
-            <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-              {!cameraActive ? (
-                <button
-                  type="button"
-                  onClick={startCamera}
-                  className="inline-flex h-14 w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 text-base font-bold text-white hover:bg-indigo-700 sm:h-11 sm:w-auto sm:text-sm"
-                >
-                  <Camera className="h-5 w-5" />
-                  <span>{t.scanner.startCamera}</span>
-                </button>
-              ) : (
                 <button
                   type="button"
                   onClick={() => {
@@ -801,78 +701,66 @@ export const DoorCheckinPage: React.FC = () => {
                       // ignore
                     }
                   }}
-                  className="inline-flex items-center gap-2 rounded-lg bg-slate-800 hover:bg-slate-700 px-4 py-2.5 text-sm font-semibold text-white"
+                  aria-label={t.scanner.stopCamera}
+                  className="absolute bottom-3 right-3 grid h-11 w-11 place-items-center rounded-full bg-black/55 text-white backdrop-blur"
                 >
-                  <CameraOff className="w-4 h-4" />
-                  <span>{t.scanner.stopCamera}</span>
+                  <CameraOff className="h-5 w-5" />
                 </button>
-              )}
-
-              <div>
-                <input
-                  ref={qrImageInputRef}
-                  type="file"
-                  accept="image/*"
-                  onChange={handleQrFileUpload}
-                  className="hidden"
-                />
+              </div>
+            ) : (
+              <div className="relative grid min-h-64 place-items-center p-6">
                 <button
                   type="button"
-                  onClick={() => qrImageInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3.5 py-2.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                  onClick={startCamera}
+                  className="inline-flex h-16 w-full max-w-sm items-center justify-center gap-3 rounded-2xl bg-indigo-600 text-lg font-bold text-white shadow-lg shadow-indigo-600/30 hover:bg-indigo-700"
                 >
-                  <ImageUp className="w-4 h-4" />
-                  <span>{lang === 'ka' ? 'QR სურათის ატვირთვა' : 'Scan QR Image'}</span>
+                  <Camera className="h-6 w-6" />
+                  <span>{t.scanner.startCamera}</span>
                 </button>
-              </div>
-            </div>
-
-            {cameraError && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-200">
-                {cameraError}
+                <ScanFlash flash={flash} lang={lang} onReentry={(id) => scanCode('reentry', { reentry: true, passId: id })} onClose={() => setFlash(null)} />
               </div>
             )}
+          </div>
 
-            {cameraActive && (
-              <div className="relative mx-auto aspect-square w-full max-h-[62vh] overflow-hidden rounded-2xl bg-black sm:aspect-video sm:max-h-80">
-                <video ref={videoRef} playsInline muted autoPlay className="h-full w-full object-cover" />
-                <canvas ref={canvasRef} className="hidden" />
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center">
-                  <div className="aspect-square w-[62%] max-w-72 rounded-2xl border-[3px] border-white/85 shadow-[0_0_0_9999px_rgba(0,0,0,0.35)]" />
-                </div>
-                {verifying && (
-                  <div className="absolute inset-x-0 bottom-3 text-center text-xs font-semibold text-white/90">
-                    {lang === 'ka' ? 'მოწმდება…' : 'Checking…'}
-                  </div>
-                )}
-              </div>
-            )}
+          {cameraError && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">{cameraError}</div>
+          )}
 
-            {/* Manual QR Token / Ticket # Entry */}
+          <div className="rounded-2xl border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-900">
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                runVerification(manualCode);
+                scanCode(manualCode);
               }}
-              className="flex flex-col sm:flex-row gap-2"
+              className="flex gap-2"
             >
               <input
                 aria-label="QR code or ticket number"
                 value={manualCode}
                 onChange={(e) => setManualCode(e.target.value)}
-                placeholder={t.scanner.manualCodePlaceholder}
-                className="w-full min-w-0 sm:flex-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3.5 py-2.5 text-sm font-mono"
+                placeholder={lang === 'ka' ? 'ბილეთის ნომერი, მაგ. EF-1B14…' : 'Ticket number, e.g. EF-1B14…'}
+                autoCapitalize="characters"
+                autoCorrect="off"
+                className="min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 font-mono text-sm dark:border-slate-700 dark:bg-slate-950"
               />
               <button
                 type="submit"
                 disabled={verifying || !manualCode.trim()}
-                className="rounded-lg bg-slate-900 dark:bg-indigo-600 hover:bg-slate-800 disabled:opacity-50 px-5 py-2.5 text-sm font-semibold text-white whitespace-nowrap shrink-0"
+                className="shrink-0 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50 dark:bg-indigo-600"
               >
-                {verifying ? t.common.loading : t.scanner.verifyCode}
+                {t.scanner.verifyCode}
+              </button>
+              <input ref={qrImageInputRef} type="file" accept="image/*" onChange={handleQrFileUpload} className="hidden" />
+              <button
+                type="button"
+                onClick={() => qrImageInputRef.current?.click()}
+                aria-label={lang === 'ka' ? 'QR სურათის ატვირთვა' : 'Scan QR image'}
+                className="grid w-11 shrink-0 place-items-center rounded-xl border border-slate-200 dark:border-slate-700"
+              >
+                <ImageUp className="h-5 w-5" />
               </button>
             </form>
           </div>
-
         </div>
       )}
 

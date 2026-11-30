@@ -37,9 +37,10 @@ export async function sha256Hex(input: string): Promise<string> {
 }
 
 export function ticketNumber(prefix = 'EF'): string {
-  const bytes = new Uint8Array(5);
+  // 48 random bits → practically never repeats, even across tens of thousands of tickets.
+  const bytes = new Uint8Array(6);
   crypto.getRandomValues(bytes);
-  return `${prefix}-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase().slice(0, 9)}`;
+  return `${prefix}-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase()}`;
 }
 
 /**

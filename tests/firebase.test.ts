@@ -237,3 +237,37 @@ test('public invitation link: scenarios 1–15', async () => {
   await expectError(call('GET', `/public/invite/${token}`), 'LINK_NOT_FOUND');
   token = regen.settings.token;
 });
+
+test('invites batch without limit + one-step scanner (auto-confirm, fast repeat, races)', async () => {
+  await loginAs(ADMIN);
+  const batch = await call('POST', `/events/${eventId}/passes/batch`, { categoryId: '__invites__', quantity: 1200, passType: 'unnamed_ticket', allowedAdmissionsPerPass: 1 });
+  assert.equal(batch.issuedCount, 1200); // far above any category limit
+  assert.equal(new Set(batch.passes.map((p: any) => p.ticketNumber)).size, 1200); // every ticket number different
+  const cats = await call('GET', `/events/${eventId}/categories`);
+  assert.ok(cats.categories.some((c: any) => c.unlimited === true && c.name === 'Invites'));
+
+  const ids = batch.passes.slice(0, 12).map((p: any) => p.id);
+  const tokens: string[] = await Promise.all(ids.map(async (id: string) => (await call('GET', `/events/${eventId}/passes/${id}/qr`)).qrToken));
+  assert.equal(new Set(tokens).size, tokens.length); // every QR different
+
+  await loginAs(DOOR);
+  // scan ten different invites one after another: each is confirmed automatically
+  for (const tk of tokens.slice(0, 10)) {
+    const r = await call('POST', '/checkin/scan', { code: tk });
+    assert.equal(r.status, 'ADMITTED');
+    assert.equal(r.admitted, true);
+  }
+  // the same invite again → refused
+  const again = await call('POST', '/checkin/scan', { code: tokens[0] });
+  assert.equal(again.admitted, false);
+  assert.equal(again.status, 'ALREADY_USED');
+  // typed ticket number works too
+  const typed = await call('POST', '/checkin/scan', { code: batch.passes[10].ticketNumber.toLowerCase() });
+  assert.equal(typed.status, 'ADMITTED');
+  // two phones scan the same invite at the same moment → exactly one entry
+  const race = await Promise.all([1, 2, 3].map(() => call('POST', '/checkin/scan', { code: tokens[11] })));
+  assert.equal(race.filter((r: any) => r.admitted).length, 1);
+  // unknown code
+  assert.equal((await call('POST', '/checkin/scan', { code: 'EF2.not-a-real-code-000000' })).status, 'INVALID');
+  await logout();
+});

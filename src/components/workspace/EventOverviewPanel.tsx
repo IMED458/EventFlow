@@ -12,6 +12,7 @@ interface Category {
   active_issued: number;
   checked_in_people: number;
   is_active: number;
+  unlimited?: boolean;
 }
 
 interface Summary {
@@ -222,7 +223,9 @@ const CategoryCard: React.FC<{
           <p className="truncate text-sm font-bold">{label}</p>
           <p className="text-xs text-slate-500">{issued} {L('გაცემული', 'issued')} · {Number(cat.checked_in_people || 0)} {L('შემოვიდა', 'in')}</p>
         </div>
-        {canManage ? (
+        {cat.unlimited ? (
+          <p className="text-2xl font-bold" title="Unlimited">∞</p>
+        ) : canManage ? (
           <input
             type="number"
             min={1}
@@ -239,10 +242,10 @@ const CategoryCard: React.FC<{
         )}
       </div>
       <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-        <div className="h-full rounded-full" style={{ width: `${total ? Math.min(100, (issued / total) * 100) : 0}%`, background: cat.color }} />
+        <div className="h-full rounded-full" style={{ width: `${cat.unlimited ? 0 : total ? Math.min(100, (issued / total) * 100) : 0}%`, background: cat.color }} />
       </div>
       <div className="mt-2.5 flex items-center justify-between text-xs">
-        <span className="text-slate-500">{Math.max(0, total - issued)} {L('თავისუფალი', 'left')}</span>
+        <span className="text-slate-500">{cat.unlimited ? L('ლიმიტის გარეშე', 'No limit') : `${Math.max(0, total - issued)} ${L('თავისუფალი', 'left')}`}</span>
         <button type="button" onClick={onOpen} className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400">{L('გენერაცია →', 'Generate →')}</button>
       </div>
     </div>

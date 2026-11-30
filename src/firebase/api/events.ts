@@ -194,6 +194,10 @@ export async function createEvent(body: Row) {
       maxAdm: 2, reentry: true, gates: [gMain, gVip], zones: [zGen, zVip], templateId: tpl.byKey.obsidian_gold || null,
     })));
   }
+  ops.push((b) => b.set(ref(C.categories, genId('cat')), { ...categoryDoc(eventId, {
+    name: 'Invites', color: '#0EA5E9', description: 'ინვაითები — რაოდენობის შეზღუდვის გარეშე', total: 1_000_000, price: 0,
+    maxAdm: 1, reentry: false, gates: [gMain], zones: [zGen], templateId: tpl.byKey.botanical_ivory || null,
+  }), unlimited: true }));
   ops.push((b) => b.set(ref(C.guestLists, genId('gl')), { event_id: eventId, name: 'Main Guest List', description: 'ამ ღონისძიების ძირითადი სია', default_category_id: catRegular, created_at: nowIso() }));
   if (catVip) {
     ops.push((b) => b.set(ref(C.guestLists, genId('gl')), { event_id: eventId, name: 'VIP Guest List', description: 'ამ ღონისძიების VIP სტუმრების სია', default_category_id: catVip, created_at: nowIso() }));

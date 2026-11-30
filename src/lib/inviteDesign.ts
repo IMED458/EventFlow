@@ -44,3 +44,53 @@ export function toPassPayload(
     qrDataUrl: p.qrDataUrl || '',
   };
 }
+
+/**
+ * Renders passes on their designs and downloads them as images:
+ * one pass → a PNG file, several → a ZIP of PNGs (one file per ticket).
+ */
+export async function downloadDesignedPasses(
+  items: Array<{ pass: Record<string, any>; qrDataUrl: string }>,
+  templates: InvitationTemplate[],
+  fallbackTemplateId: string | null,
+  onProgress?: (done: number, total: number) => void
+) {
+  const { renderInvitationToCanvas } = await import('./invitationRenderer');
+  const pick = (id: string | null | undefined) =>
+    templates.find((t) => t.id === id) || templates.find((t) => t.id === fallbackTemplateId) || fallbackInviteTemplate();
+  const canvas = document.createElement('canvas');
+  const toPayload = (it: { pass: Record<string, any>; qrDataUrl: string }) => ({
+    id: it.pass.id,
+    ticket_number: it.pass.ticket_number,
+    guest_name: it.pass.guest_name || null,
+    category_name: it.pass.category_name || '',
+    event_name: it.pass.event_name || '',
+    start_at: it.pass.start_at || '',
+    venue_name: it.pass.venue_name || '',
+    allowed_admissions: Number(it.pass.allowed_admissions || 1),
+    qrDataUrl: it.qrDataUrl,
+  });
+  const save = (href: string, name: string) => {
+    const a = document.createElement('a');
+    a.href = href;
+    a.download = name;
+    a.click();
+  };
+  if (items.length === 1) {
+    await renderInvitationToCanvas(canvas, pick(items[0].pass.template_id), toPayload(items[0]));
+    save(canvas.toDataURL('image/png'), `${items[0].pass.ticket_number}.png`);
+    onProgress?.(1, 1);
+    return;
+  }
+  const JSZip = (await import('jszip')).default;
+  const zip = new JSZip();
+  for (let i = 0; i < items.length; i++) {
+    await renderInvitationToCanvas(canvas, pick(items[i].pass.template_id), toPayload(items[i]));
+    zip.file(`${items[i].pass.ticket_number}.png`, canvas.toDataURL('image/png').split(',')[1], { base64: true });
+    onProgress?.(i + 1, items.length);
+  }
+  const blob = await zip.generateAsync({ type: 'blob' });
+  const url = URL.createObjectURL(blob);
+  save(url, `tickets_${items.length}.zip`);
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
