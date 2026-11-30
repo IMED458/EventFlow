@@ -40,6 +40,8 @@ export const DoorCheckinPage: React.FC = () => {
   const {
     user,
     selectedEventId,
+    setSelectedEventId,
+    events,
     selectedEvent,
     gates,
     zones,
@@ -164,14 +166,15 @@ export const DoorCheckinPage: React.FC = () => {
 
   const handleConfirmAdmit = useCallback(
     async (passId: string, count: number, idempKey: string, isReentry = false) => {
-      if (!selectedEventId || admitting) return;
+      if (admitting) return;
       if (!online) {
         showToast(t.common.offline, 'error');
         return;
       }
       setAdmitting(true);
       try {
-        const res = await apiFetch<{ zoneOnly?: boolean }>(`/events/${selectedEventId}/checkin/admit`, {
+        // Universal scanner: the server finds the pass's event itself.
+        const res = await apiFetch<{ zoneOnly?: boolean }>(`/checkin/admit`, {
           method: 'POST',
           body: JSON.stringify({
             passId,
@@ -221,7 +224,7 @@ export const DoorCheckinPage: React.FC = () => {
 
   const runVerification = useCallback(
     async (code: string) => {
-      if (!selectedEventId || !code.trim() || verifying) return;
+      if (!code.trim() || verifying) return;
       if (!online) {
         showToast(t.common.offline, 'error');
         return;
@@ -232,10 +235,11 @@ export const DoorCheckinPage: React.FC = () => {
       setCurrentIdempKey(newIdemp);
 
       try {
-        const res = await apiFetch<Record<string, any>>(`/events/${selectedEventId}/checkin/verify`, {
+        const res = await apiFetch<Record<string, any>>(`/checkin/verify`, {
           method: 'POST',
           body: JSON.stringify({
             code: code.trim(),
+            hintEventId: selectedEventId || null,
             gateId: selectedGateId || null,
             zoneId: isZoneCheckpoint ? selectedZoneId || null : null,
             isZoneCheckpoint,
@@ -427,10 +431,25 @@ export const DoorCheckinPage: React.FC = () => {
 
   return (
     <div className="max-w-4xl mx-auto space-y-5">
+      {/* One scanner for all events: QR codes identify their own event. The event
+          picked here only sets the gate/zone context and the name-list search. */}
+      <div className="rounded-xl border border-indigo-100 bg-indigo-50/60 px-4 py-2.5 text-xs text-indigo-900 dark:border-indigo-900/50 dark:bg-indigo-950/30 dark:text-indigo-200">
+        {lang === 'ka'
+          ? 'ერთი სკანერი ყველა ღონისძიებისთვის — ბილეთი, ინვაითი, VIP თუ ლინკით მიღებული მოსაწვევი ავტომატურად ამოიცნობს თავის ღონისძიებას.'
+          : 'One scanner for every event — tickets, invitations, VIP and link invitations identify their own event automatically.'}
+      </div>
+
       {/* Live Attendance Mini Strip */}
       {liveStats && (
         <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-          <span className="font-semibold">{selectedEvent?.name}</span>
+          <select
+            value={selectedEventId}
+            onChange={(e) => setSelectedEventId(e.target.value)}
+            aria-label={lang === 'ka' ? 'შესასვლელის ღონისძიება' : 'Gate event'}
+            className="max-w-[60%] rounded-lg border border-slate-200 bg-transparent px-2 py-1 font-semibold dark:border-slate-700"
+          >
+            {events.map((ev) => <option key={ev.id} value={ev.id}>{ev.name}</option>)}
+          </select>
           <div className="flex items-center gap-4 font-mono tabular-nums">
             <span>
               {lang === 'ka' ? 'შესული:' : 'Admitted:'}{' '}
@@ -685,6 +704,12 @@ export const DoorCheckinPage: React.FC = () => {
                   </div>
                 );
               })()}
+
+              {scanResult.event?.name && (
+                <p className="text-xs font-semibold opacity-80">
+                  {lang === 'ka' ? 'ღონისძიება' : 'Event'}: <span className="font-bold">{scanResult.event.name}</span>
+                </p>
+              )}
 
               {scanResult.pass && (
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-black/10 dark:border-white/10 text-sm">

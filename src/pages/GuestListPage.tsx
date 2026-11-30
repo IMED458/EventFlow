@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
+import { splitFullName } from '../lib/phone';
 
 export const GuestListPage: React.FC = () => {
   const { selectedEventId, apiFetch, can, t, lang, showToast, confirmAction } = useApp();
@@ -35,8 +36,7 @@ export const GuestListPage: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [guestForm, setGuestForm] = useState({
-    firstName: '',
-    lastName: '',
+    fullName: '',
     phone: '',
     email: '',
     company: '',
@@ -102,8 +102,7 @@ export const GuestListPage: React.FC = () => {
   const openAddGuest = () => {
     setEditingGuest(null);
     setGuestForm({
-      firstName: '',
-      lastName: '',
+      fullName: '',
       phone: '',
       email: '',
       company: '',
@@ -120,8 +119,7 @@ export const GuestListPage: React.FC = () => {
   const openEditGuest = (g: Record<string, any>) => {
     setEditingGuest(g);
     setGuestForm({
-      firstName: g.first_name || '',
-      lastName: g.last_name || '',
+      fullName: g.full_name || `${g.first_name || ''} ${g.last_name || ''}`.trim(),
       phone: g.phone || '',
       email: g.email || '',
       company: g.company || '',
@@ -138,17 +136,22 @@ export const GuestListPage: React.FC = () => {
   const handleSaveGuest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedEventId) return;
+    // One "full name" input; the API still stores first and last name separately.
+    const { fullName, ...rest } = guestForm;
+    const { firstName, lastName } = splitFullName(fullName);
+    if (!firstName) return;
+    const payload = { ...rest, firstName, lastName };
     try {
       if (editingGuest) {
         await apiFetch(`/events/${selectedEventId}/guests/${editingGuest.id}`, {
           method: 'PATCH',
-          body: JSON.stringify(guestForm),
+          body: JSON.stringify(payload),
         });
         showToast(lang === 'ka' ? 'სტუმარი განახლდა' : 'Guest updated', 'success');
       } else {
         const res = await apiFetch<{ duplicateWarning?: string | null }>(`/events/${selectedEventId}/guests`, {
           method: 'POST',
-          body: JSON.stringify(guestForm),
+          body: JSON.stringify(payload),
         });
         if (res.duplicateWarning) {
           showToast(res.duplicateWarning, 'warning');
@@ -212,8 +215,7 @@ export const GuestListPage: React.FC = () => {
   const downloadTemplate = () => {
     const ws = XLSX.utils.json_to_sheet([
       {
-        first_name: 'გიორგი',
-        last_name: 'ბერიძე',
+        full_name: 'გიორგი ბერიძე',
         phone: '+995 599 00 11 22',
         email: 'giorgi@example.ge',
         company: 'Company LLC',
@@ -256,8 +258,11 @@ export const GuestListPage: React.FC = () => {
       const rawRows = XLSX.utils.sheet_to_json<Record<string, any>>(sheet);
       const mapped = rawRows
         .map((r) => {
-          const first = String(r.first_name || r.FirstName || r['სახელი'] || r.name || r.Name || '').trim();
-          const last = String(r.last_name || r.LastName || r['გვარი'] || '').trim();
+          // Accepts one "full name" column (preferred) or separate first/last name columns.
+          const full = String(r.full_name || r.FullName || r['სახელი და გვარი'] || r['სახელი, გვარი'] || '').trim();
+          const split = full ? splitFullName(full) : null;
+          const first = split ? split.firstName : String(r.first_name || r.FirstName || r['სახელი'] || r.name || r.Name || '').trim();
+          const last = split ? split.lastName : String(r.last_name || r.LastName || r['გვარი'] || '').trim();
           if (!first) return null;
           return {
             firstName: first,
@@ -626,20 +631,14 @@ export const GuestListPage: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              <div>
-                <label className="block text-xs font-medium mb-1">{lang === 'ka' ? 'სახელი *' : 'First Name *'}</label>
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium mb-1">{lang === 'ka' ? 'სახელი და გვარი *' : 'Full name *'}</label>
                 <input
                   required
-                  value={guestForm.firstName}
-                  onChange={(e) => setGuestForm({ ...guestForm, firstName: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium mb-1">{lang === 'ka' ? 'გვარი' : 'Last Name'}</label>
-                <input
-                  value={guestForm.lastName}
-                  onChange={(e) => setGuestForm({ ...guestForm, lastName: e.target.value })}
+                  autoFocus
+                  value={guestForm.fullName}
+                  onChange={(e) => setGuestForm({ ...guestForm, fullName: e.target.value })}
+                  placeholder={lang === 'ka' ? 'მაგ. გიორგი მაისურაძე' : 'e.g. Giorgi Maisuradze'}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>

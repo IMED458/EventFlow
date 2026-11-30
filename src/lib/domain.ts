@@ -295,6 +295,22 @@ export interface PassEvaluationResult {
 }
 
 export function evaluateScanAccess(input: PassEvaluationInput): PassEvaluationResult {
+  // A revoked pass is reported as revoked (not just "invalid") so door staff see why.
+  if (
+    input.passExists &&
+    input.passEventId === input.selectedEventId &&
+    (input.passStatus === 'revoked' || input.passStatus === 'voided')
+  ) {
+    return {
+      status: 'REVOKED',
+      canAdmit: false,
+      canReenter: false,
+      remainingAdmissions: 0,
+      usedAdmissions: input.usedAdmissions ?? 0,
+      allowedAdmissions: input.allowedAdmissions ?? 1,
+    };
+  }
+
   if (!input.passExists || input.credentialActive === false) {
     return {
       status: 'INVALID',

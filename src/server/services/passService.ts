@@ -161,9 +161,9 @@ export function revokePassTransaction(
 
     db.prepare(`
       UPDATE passes
-      SET status = 'revoked', revoked_at = datetime('now'), revoked_reason = ?
+      SET status = 'revoked', revoked_at = datetime('now'), revoked_reason = ?, revoked_by = ?
       WHERE id = ?
-    `).run(params.reason || 'გაუქმებულია ადმინისტრატორის მიერ', params.passId);
+    `).run(params.reason || 'გაუქმებულია ადმინისტრატორის მიერ', params.actorUserId, params.passId);
 
     db.prepare('UPDATE qr_credentials SET is_active = 0 WHERE pass_id = ?').run(params.passId);
 

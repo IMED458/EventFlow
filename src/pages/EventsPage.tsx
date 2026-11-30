@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Calendar, Edit2, Plus, Search, Trash2, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Calendar, Edit2, LoaderCircle, MapPin, Plus, Search, Sparkles, Trash2, X } from 'lucide-react';
 import { useApp, EventSummary } from '../contexts/AppContext';
 import { PageId } from '../components/AppShell';
 
@@ -10,6 +10,9 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<EventSummary | null>(null);
   const [saving, setSaving] = useState(false);
+  const [aiBrief, setAiBrief] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [aiAvailable, setAiAvailable] = useState<boolean | null>(null);
 
   const [form, setForm] = useState({
     name: '',
@@ -48,6 +51,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
       generalPriceGel: 60,
       vipPriceGel: 180,
     });
+    setAiBrief('');
     setModalOpen(true);
   };
 
@@ -70,7 +74,59 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
       generalPriceGel: 60,
       vipPriceGel: 180,
     });
+    setAiBrief('');
     setModalOpen(true);
+  };
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    apiFetch<{ configured: boolean }>('/ai/status')
+      .then((result) => setAiAvailable(result.configured))
+      .catch(() => setAiAvailable(false));
+  }, [apiFetch, modalOpen]);
+
+  const handleAiDraft = async () => {
+    if (aiBrief.trim().length < 10 || aiLoading) return;
+    setAiLoading(true);
+    try {
+      const result = await apiFetch<{
+        draft: {
+          name: string;
+          description: string;
+          venueName: string;
+          location: string;
+          totalCapacity: number;
+          estimatedAttendees: number;
+          hasVip: boolean;
+          generalQuantity: number;
+          vipQuantity: number;
+          generalPriceGel: number;
+          vipPriceGel: number;
+        };
+      }>('/ai/event-draft', {
+        method: 'POST',
+        body: JSON.stringify({
+          brief: aiBrief.trim(),
+          language: lang,
+          current: {
+            name: form.name,
+            description: form.description,
+            venueName: form.venueName,
+            location: form.location,
+            totalCapacity: form.totalCapacity,
+          },
+        }),
+      });
+      setForm((current) => ({ ...current, ...result.draft }));
+      showToast(
+        lang === 'ka' ? 'AI მონახაზი მომზადდა — გადაამოწმეთ და შეინახეთ' : 'AI draft is ready — review and save',
+        'success'
+      );
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'AI generation failed', 'error');
+    } finally {
+      setAiLoading(false);
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -145,7 +201,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
   return (
     <div className="space-y-6">
       {/* Toolbar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="surface-card flex flex-col lg:flex-row lg:items-center justify-between gap-4 p-4 sm:p-5">
         <div className="flex flex-wrap items-center gap-3 flex-1">
           <div className="relative flex-1 min-w-[220px] max-w-sm">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
@@ -154,14 +210,14 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t.common.search}
-              className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 pl-9 pr-3 py-2 text-sm"
+              className="field pl-9"
             />
           </div>
           <select
             aria-label="Filter by status"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value)}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm"
+            className="field sm:w-auto"
           >
             <option value="all">{t.common.all}</option>
             {(['draft', 'published', 'active', 'completed', 'cancelled', 'archived'] as const).map((st) => (
@@ -176,7 +232,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
           <button
             type="button"
             onClick={openCreate}
-            className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 px-4 py-2 text-sm font-semibold text-white whitespace-nowrap shrink-0"
+            className="btn-primary"
           >
             <Plus className="w-4 h-4" />
             <span>{lang === 'ka' ? 'ახალი ღონისძიება' : 'New Event'}</span>
@@ -189,7 +245,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
         {filtered.map((ev) => (
           <div
             key={ev.id}
-            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden flex flex-col"
+            className="surface-card group overflow-hidden flex flex-col transition duration-200 hover:-translate-y-0.5 hover:shadow-xl hover:shadow-slate-900/5"
           >
             <div className="h-40 bg-slate-900 relative">
               <img
@@ -198,14 +254,14 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
               />
+              <div className="absolute inset-0 bg-gradient-to-t from-slate-950/75 via-transparent to-transparent" />
+              <span className="absolute left-4 bottom-4 rounded-full border border-white/20 bg-slate-950/55 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur">
+                {t.eventStatuses[ev.status as keyof typeof t.eventStatuses] || ev.status}
+              </span>
             </div>
             <div className="p-5 flex-1 flex flex-col justify-between gap-4">
               <div>
                 <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                  <span className="font-semibold text-indigo-600 dark:text-indigo-400">
-                    {t.eventStatuses[ev.status as keyof typeof t.eventStatuses] || ev.status}
-                  </span>
-                  <span aria-hidden="true">·</span>
                   <span className="tabular-nums">{new Date(ev.start_at).toLocaleDateString('en-GB')}</span>
                   <span aria-hidden="true">·</span>
                   <span className={ev.has_vip !== 0 ? 'text-amber-600 dark:text-amber-400 font-medium' : 'text-slate-400'}>
@@ -213,7 +269,10 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                   </span>
                 </div>
                 <h3 className="mt-1.5 text-lg font-bold tracking-tight">{ev.name}</h3>
-                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">{ev.venue_name} · {ev.location}</p>
+                <p className="mt-2 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  <MapPin className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{ev.venue_name} · {ev.location}</span>
+                </p>
               </div>
 
               <div className="grid grid-cols-3 gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 text-xs">
@@ -240,7 +299,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                     setSelectedEventId(ev.id);
                     onNavigate('event-dashboard');
                   }}
-                  className="flex-1 rounded-lg bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white py-2 px-3 text-xs font-semibold whitespace-nowrap"
+                  className="btn-secondary flex-1 justify-center border-transparent bg-slate-900 text-white hover:bg-slate-800 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-200"
                 >
                   {lang === 'ka' ? 'მართვა / პანელი' : 'Manage Event'}
                 </button>
@@ -279,21 +338,73 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
 
       {/* Create/Edit Modal */}
       {modalOpen && (
-        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 overflow-y-auto">
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-3 sm:p-6 overflow-y-auto backdrop-blur-sm">
           <form
             onSubmit={handleSave}
-            className="w-full max-w-xl rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-4 shadow-xl"
+            className="my-auto w-full max-w-2xl rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-5 shadow-2xl"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold">
-                {editing
-                  ? lang === 'ka' ? 'ღონისძიების რედაქტირება' : 'Edit Event'
-                  : lang === 'ka' ? 'ახალი ღონისძიება' : 'Create Event'}
-              </h3>
+              <div>
+                <h3 className="text-lg font-bold">
+                  {editing
+                    ? lang === 'ka' ? 'ღონისძიების რედაქტირება' : 'Edit Event'
+                    : lang === 'ka' ? 'ახალი ღონისძიება' : 'Create Event'}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  {lang === 'ka' ? 'შეავსეთ ხელით ან დაიწყეთ AI მონახაზით' : 'Fill it manually or start with an AI draft'}
+                </p>
+              </div>
               <button type="button" aria-label="Close" onClick={() => setModalOpen(false)} className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800">
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            <section className="rounded-2xl border border-violet-200 bg-gradient-to-br from-violet-50 to-indigo-50 p-4 dark:border-violet-900/70 dark:from-violet-950/40 dark:to-indigo-950/30">
+              <div className="flex items-start gap-3">
+                <div className="rounded-xl bg-violet-600 p-2 text-white shadow-lg shadow-violet-600/20">
+                  <Sparkles className="h-4 w-4" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-bold">{lang === 'ka' ? 'AI ღონისძიების დამგეგმავი' : 'AI Event Planner'}</p>
+                      <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300">
+                        {lang === 'ka' ? 'აღწერეთ იდეა ერთი–ორი წინადადებით' : 'Describe the idea in one or two sentences'}
+                      </p>
+                    </div>
+                    <span className={`rounded-full px-2 py-1 text-[10px] font-bold ${aiAvailable ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-white/80 text-slate-500 dark:bg-slate-900/70'}`}>
+                      {aiAvailable === null
+                        ? lang === 'ka' ? 'მოწმდება…' : 'Checking…'
+                        : aiAvailable
+                          ? 'Google AI Studio'
+                          : lang === 'ka' ? 'საჭიროა API გასაღები' : 'API key required'}
+                    </span>
+                  </div>
+                  <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                    <textarea
+                      rows={2}
+                      value={aiBrief}
+                      onChange={(event) => setAiBrief(event.target.value)}
+                      placeholder={
+                        lang === 'ka'
+                          ? 'მაგ: 500-კაციანი ტექნოლოგიური კონფერენცია თბილისში, ერთი VIP ზონით…'
+                          : 'e.g. A 500-person technology conference in Tbilisi with one VIP area…'
+                      }
+                      className="field min-h-20 flex-1 resize-none bg-white/90 dark:bg-slate-950/80"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAiDraft}
+                      disabled={aiLoading || aiBrief.trim().length < 10 || aiAvailable === false}
+                      className="btn-primary self-stretch sm:self-end"
+                    >
+                      {aiLoading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                      <span>{lang === 'ka' ? 'მონახაზის შექმნა' : 'Create draft'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="sm:col-span-2">
@@ -473,11 +584,11 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
               </div>
             </div>
 
-            <div className="flex justify-end gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">
-              <button type="button" onClick={() => setModalOpen(false)} className="rounded-lg border border-slate-300 dark:border-slate-700 px-4 py-2 text-sm font-medium">
+            <div className="flex justify-end gap-3 pt-4 border-t border-slate-200 dark:border-slate-800">
+              <button type="button" onClick={() => setModalOpen(false)} className="btn-secondary">
                 {t.common.cancel}
               </button>
-              <button type="submit" disabled={saving} className="rounded-lg bg-indigo-600 hover:bg-indigo-700 px-4 py-2 text-sm font-semibold text-white">
+              <button type="submit" disabled={saving} className="btn-primary">
                 {saving ? t.common.loading : t.common.save}
               </button>
             </div>

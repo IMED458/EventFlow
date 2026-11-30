@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
+import { splitFullName } from '../lib/phone';
 import { PageId } from '../components/AppShell';
 import { InvitationTemplate } from '../lib/invitationRenderer';
 import { TicketDesignGenerator } from '../components/TicketDesignGenerator';
@@ -24,7 +25,11 @@ import { PassDesignPreviewModal } from '../components/PassDesignPreviewModal';
 
 type EventTab = 'overview' | 'tickets' | 'guests' | 'designs';
 
-export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNavigate }) => {
+/**
+ * `embedded` renders only the live overview (KPIs, charts, gates, zones) so the
+ * event workspace can show it under its own top panel.
+ */
+export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void; embedded?: boolean }> = ({ onNavigate, embedded = false }) => {
   const {
     selectedEvent,
     selectedEventId,
@@ -233,7 +238,7 @@ export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void }> =
     try {
       await apiFetch(`/events/${selectedEventId}/guests`, {
         method: 'POST',
-        body: JSON.stringify(guestForm),
+        body: JSON.stringify({ ...guestForm, ...splitFullName(guestForm.firstName) }),
       });
       setGuestModalOpen(false);
       showToast(lang === 'ka' ? 'სტუმარი დაემატა ივენთის სიაში' : 'Guest added to event list', 'success');
@@ -289,6 +294,7 @@ export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void }> =
 
   return (
     <div className="space-y-6">
+      {!embedded && (<>
       {/* Event Header + In-Event Navigation Tabs */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
@@ -391,10 +397,12 @@ export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void }> =
           )}
         </div>
       </div>
+      </>)}
 
       {/* TAB 1: OVERVIEW */}
       {activeTab === 'overview' && (
         <div className="space-y-6">
+          {!embedded && (<>
           {/* Quick In-Event Action Strip */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {can('pass:issue') && (
@@ -464,6 +472,7 @@ export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void }> =
               </p>
             </button>
           </div>
+          </>)}
 
           {/* Attendance Progress Bar */}
           <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 space-y-3">
@@ -1065,20 +1074,12 @@ export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void }> =
               </button>
             </div>
             <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium mb-1">{lang === 'ka' ? 'სახელი *' : 'First Name *'}</label>
+              <div className="col-span-2">
+                <label className="block text-xs font-medium mb-1">{lang === 'ka' ? 'სახელი და გვარი *' : 'Full name *'}</label>
                 <input
                   required
                   value={guestForm.firstName}
                   onChange={(e) => setGuestForm({ ...guestForm, firstName: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium mb-1">{lang === 'ka' ? 'გვარი' : 'Last Name'}</label>
-                <input
-                  value={guestForm.lastName}
-                  onChange={(e) => setGuestForm({ ...guestForm, lastName: e.target.value })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm"
                 />
               </div>

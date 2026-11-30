@@ -1,0 +1,180 @@
+import React, { lazy, Suspense } from 'react';
+import {
+  ArrowLeft, BarChart3, CalendarDays, ChevronDown, LayoutDashboard, Link2, ListChecks, MapPin, Palette, QrCode, Settings2, Ticket,
+} from 'lucide-react';
+import { useApp } from '../contexts/AppContext';
+import type { PageId } from '../components/AppShell';
+import { EventOverviewPanel, WorkspaceTab } from '../components/workspace/EventOverviewPanel';
+
+const EventDashboardPage = lazy(() => import('./EventDashboardPage').then((m) => ({ default: m.EventDashboardPage })));
+const GuestListPage = lazy(() => import('./GuestListPage').then((m) => ({ default: m.GuestListPage })));
+const TicketGenerationPage = lazy(() => import('./TicketGenerationPage').then((m) => ({ default: m.TicketGenerationPage })));
+const TicketCategoriesPage = lazy(() => import('./TicketCategoriesPage').then((m) => ({ default: m.TicketCategoriesPage })));
+const AccessControlPage = lazy(() => import('./AccessControlPage').then((m) => ({ default: m.AccessControlPage })));
+const InvitationStudioPage = lazy(() => import('./InvitationStudioPage').then((m) => ({ default: m.InvitationStudioPage })));
+const InvitationGalleryPage = lazy(() => import('./InvitationGalleryPage').then((m) => ({ default: m.InvitationGalleryPage })));
+const ReportsPage = lazy(() => import('./ReportsPage').then((m) => ({ default: m.ReportsPage })));
+const InvitesPanel = lazy(() => import('../components/workspace/InvitesPanel').then((m) => ({ default: m.InvitesPanel })));
+const EventReportPanel = lazy(() => import('../components/workspace/EventReportPanel').then((m) => ({ default: m.EventReportPanel })));
+
+const TAB_OF: Record<string, WorkspaceTab> = {
+  'event-dashboard': 'event-dashboard',
+  guests: 'guests',
+  tickets: 'tickets',
+  invites: 'invites',
+  gallery: 'design',
+  studio: 'design',
+  reports: 'reports',
+  categories: 'setup',
+  access: 'setup',
+};
+const PAGE_OF_TAB: Record<WorkspaceTab, PageId> = {
+  'event-dashboard': 'event-dashboard',
+  guests: 'guests',
+  tickets: 'tickets',
+  invites: 'invites',
+  design: 'gallery',
+  reports: 'reports',
+  setup: 'categories',
+};
+
+export const EventWorkspacePage: React.FC<{ page: PageId; onNavigate: (p: PageId) => void }> = ({ page, onNavigate }) => {
+  const { events, selectedEvent, selectedEventId, setSelectedEventId, can, lang, t } = useApp();
+  const L = (ka: string, en: string) => (lang === 'ka' ? ka : en);
+  const tab = TAB_OF[page] || 'event-dashboard';
+  const openTab = (next: WorkspaceTab) => onNavigate(PAGE_OF_TAB[next]);
+
+  if (!selectedEvent) {
+    return (
+      <div className="surface-card p-10 text-center">
+        <p className="text-sm text-slate-500">{L('აირჩიეთ ან შექმენით ღონისძიება', 'Choose or create an event')}</p>
+        <button type="button" onClick={() => onNavigate('events')} className="btn-primary mt-4">{t.nav.events}</button>
+      </div>
+    );
+  }
+
+  const tabs: Array<{ id: WorkspaceTab; label: string; icon: React.ReactNode; show: boolean }> = [
+    { id: 'event-dashboard', label: L('მიმოხილვა', 'Overview'), icon: <LayoutDashboard className="h-4 w-4" />, show: true },
+    { id: 'guests', label: L('სტუმრების სია', 'Guest list'), icon: <ListChecks className="h-4 w-4" />, show: can('guest:view') },
+    { id: 'tickets', label: L('ბილეთები', 'Tickets'), icon: <Ticket className="h-4 w-4" />, show: can('pass:view') },
+    { id: 'invites', label: L('ინვაით ლინკი', 'Invite link'), icon: <Link2 className="h-4 w-4" />, show: can('pass:view') },
+    { id: 'design', label: L('დიზაინი', 'Design'), icon: <Palette className="h-4 w-4" />, show: can('template:view') },
+    { id: 'reports', label: L('რეპორტი', 'Report'), icon: <BarChart3 className="h-4 w-4" />, show: can('report:view') },
+    { id: 'setup', label: L('პარამეტრები', 'Setup'), icon: <Settings2 className="h-4 w-4" />, show: can('category:view') || can('access:manage') },
+  ];
+
+  const start = new Date(selectedEvent.start_at);
+  const dateLabel = Number.isNaN(start.getTime())
+    ? selectedEvent.start_at
+    : start.toLocaleString(lang === 'ka' ? 'ka-GE' : 'en-GB', { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+  const subToggle = (items: Array<{ id: PageId; label: string }>) => (
+    <div className="mb-4 inline-flex rounded-xl border border-slate-200 bg-white p-1 dark:border-slate-700 dark:bg-slate-900">
+      {items.map((it) => (
+        <button
+          key={it.id}
+          type="button"
+          onClick={() => onNavigate(it.id)}
+          className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition ${page === it.id ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900' : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'}`}
+        >
+          {it.label}
+        </button>
+      ))}
+    </div>
+  );
+
+  return (
+    <div className="space-y-5">
+      {/* Event header + top panel */}
+      <div className="surface-card overflow-hidden">
+        <div className="flex flex-col gap-4 p-4 sm:flex-row sm:items-center sm:p-5">
+          <button type="button" onClick={() => onNavigate('events')} className="icon-button hidden sm:inline-flex" aria-label={t.nav.events}>
+            <ArrowLeft className="h-4 w-4" />
+          </button>
+          {selectedEvent.cover_image_url && (
+            <img src={selectedEvent.cover_image_url} alt="" className="hidden h-14 w-14 shrink-0 rounded-xl object-cover sm:block" />
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="relative inline-flex max-w-full items-center">
+              <select
+                value={selectedEventId}
+                onChange={(e) => setSelectedEventId(e.target.value)}
+                aria-label={t.common.selectEvent}
+                className="max-w-full cursor-pointer appearance-none truncate bg-transparent pr-6 text-xl font-extrabold tracking-tight outline-none sm:text-2xl"
+              >
+                {events.map((ev) => <option key={ev.id} value={ev.id}>{ev.name}</option>)}
+              </select>
+              <ChevronDown className="pointer-events-none absolute right-0 h-4 w-4 text-slate-400" />
+            </div>
+            <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-500">
+              <span className="inline-flex items-center gap-1.5"><CalendarDays className="h-3.5 w-3.5" />{dateLabel}</span>
+              {selectedEvent.venue_name && <span className="inline-flex items-center gap-1.5"><MapPin className="h-3.5 w-3.5" />{selectedEvent.venue_name}</span>}
+              <span className="font-semibold text-emerald-600">{t.eventStatuses[selectedEvent.status as keyof typeof t.eventStatuses] || selectedEvent.status}</span>
+            </div>
+          </div>
+          {(can('checkin:scan') || can('checkin:zone_scan')) && (
+            <button type="button" onClick={() => onNavigate('checkin')} className="btn-primary">
+              <QrCode className="h-4 w-4" />{L('სკანერი', 'Scanner')}
+            </button>
+          )}
+        </div>
+        <nav aria-label={L('ღონისძიების მენიუ', 'Event menu')} className="flex gap-1 overflow-x-auto border-t border-slate-100 px-2 py-2 dark:border-slate-800 sm:px-3">
+          {tabs.filter((x) => x.show).map((x) => {
+            const active = tab === x.id;
+            return (
+              <button
+                key={x.id}
+                type="button"
+                aria-current={active ? 'page' : undefined}
+                onClick={() => openTab(x.id)}
+                className={`inline-flex shrink-0 items-center gap-2 rounded-xl px-3.5 py-2 text-[13px] font-semibold transition ${
+                  active
+                    ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-600/20'
+                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                }`}
+              >
+                {x.icon}{x.label}
+              </button>
+            );
+          })}
+        </nav>
+      </div>
+
+      <Suspense fallback={<div className="surface-card grid min-h-48 place-items-center text-sm text-slate-500">{t.common.loading}</div>}>
+        {tab === 'event-dashboard' && (
+          <div className="space-y-6">
+            <EventOverviewPanel onOpenTab={openTab} />
+            <EventDashboardPage onNavigate={onNavigate} embedded />
+          </div>
+        )}
+        {tab === 'guests' && <GuestListPage />}
+        {tab === 'tickets' && <TicketGenerationPage />}
+        {tab === 'invites' && <InvitesPanel />}
+        {tab === 'design' && (
+          <>
+            {subToggle([
+              { id: 'gallery', label: L('მზა დიზაინები', 'Designs') },
+              { id: 'studio', label: L('რედაქტორი', 'Editor') },
+            ])}
+            {page === 'studio' ? <InvitationStudioPage /> : <InvitationGalleryPage />}
+          </>
+        )}
+        {tab === 'reports' && (
+          <div className="space-y-6">
+            <EventReportPanel />
+            <ReportsPage />
+          </div>
+        )}
+        {tab === 'setup' && (
+          <>
+            {subToggle([
+              ...(can('category:view') ? [{ id: 'categories' as PageId, label: L('ბილეთის ტიპები', 'Ticket types') }] : []),
+              ...(can('access:manage') ? [{ id: 'access' as PageId, label: L('VIP, ზონები, შესასვლელები', 'VIP, zones, gates') }] : []),
+            ])}
+            {page === 'access' ? <AccessControlPage /> : <TicketCategoriesPage />}
+          </>
+        )}
+      </Suspense>
+    </div>
+  );
+};

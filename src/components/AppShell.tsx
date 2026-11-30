@@ -1,24 +1,17 @@
 import React, { useState } from 'react';
 import {
-  Activity,
   BarChart3,
   Calendar,
-  FileSpreadsheet,
-  FolderOpen,
+  CalendarCheck2,
   History,
   LayoutDashboard,
   LogOut,
   Menu,
   Moon,
-  Palette,
   QrCode,
   Settings,
-  Shield,
   Sun,
-  Tag,
-  Ticket,
   Users,
-  UserCheck,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -39,14 +32,20 @@ export type PageId =
   | 'staff'
   | 'logs'
   | 'reports'
+  | 'invites'
   | 'settings';
+
+/** Pages that belong to one event and are shown inside the event workspace. */
+export const EVENT_PAGES: PageId[] = ['event-dashboard', 'guests', 'categories', 'tickets', 'studio', 'gallery', 'access', 'reports', 'invites'];
+
+type NavGroup = 'overview' | 'event' | 'manage';
 
 interface NavItem {
   id: PageId;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
   permission?: PermissionCode;
-  group: 'main' | 'operations' | 'admin';
+  group: NavGroup;
 }
 
 export const AppShell: React.FC<{
@@ -62,137 +61,133 @@ export const AppShell: React.FC<{
     theme,
     toggleTheme,
     online,
-    events,
-    selectedEventId,
-    setSelectedEventId,
     can,
     logout,
   } = useApp();
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  // Sidebar holds only global pages. Everything about one event (lists, tickets,
+  // invitations, design, report) lives inside the event itself, behind its top panel.
   const navItems: NavItem[] = [
-    { id: 'dashboard', label: t.nav.dashboard, icon: LayoutDashboard, group: 'main' },
-    { id: 'events', label: t.nav.events, icon: Calendar, permission: 'event:view', group: 'main' },
-    { id: 'event-dashboard', label: t.nav.eventDashboard, icon: Activity, permission: 'event:view', group: 'main' },
-    { id: 'checkin', label: t.nav.checkin, icon: QrCode, permission: 'checkin:scan', group: 'operations' },
-    { id: 'guests', label: t.nav.guests, icon: UserCheck, permission: 'guest:view', group: 'operations' },
-    { id: 'categories', label: t.nav.categories, icon: Tag, permission: 'category:view', group: 'operations' },
-    { id: 'tickets', label: t.nav.tickets, icon: Ticket, permission: 'pass:view', group: 'operations' },
-    { id: 'studio', label: t.nav.studio, icon: Palette, permission: 'template:view', group: 'operations' },
-    { id: 'gallery', label: t.nav.gallery, icon: FolderOpen, permission: 'template:view', group: 'operations' },
-    { id: 'access', label: t.nav.access, icon: Shield, permission: 'access:manage', group: 'admin' },
-    { id: 'staff', label: t.nav.staff, icon: Users, permission: 'staff:view', group: 'admin' },
-    { id: 'logs', label: t.nav.logs, icon: History, permission: 'checkin:view_logs', group: 'admin' },
-    { id: 'reports', label: t.nav.reports, icon: FileSpreadsheet, permission: 'report:view', group: 'admin' },
-    { id: 'settings', label: t.nav.settings, icon: Settings, group: 'admin' },
+    { id: 'dashboard', label: t.nav.dashboard, icon: LayoutDashboard, group: 'overview' },
+    { id: 'events', label: t.nav.events, icon: Calendar, permission: 'event:view', group: 'overview' },
+    { id: 'checkin', label: lang === 'ka' ? 'სკანერი' : 'Scanner', icon: QrCode, permission: 'checkin:scan', group: 'overview' },
+    { id: 'staff', label: t.nav.staff, icon: Users, permission: 'staff:view', group: 'manage' },
+    { id: 'logs', label: t.nav.logs, icon: History, permission: 'checkin:view_logs', group: 'manage' },
+    { id: 'settings', label: t.nav.settings, icon: Settings, group: 'manage' },
   ];
+  const isEventPage = EVENT_PAGES.includes(activePage);
 
-  // Filter nav items by role permissions (allow vip_staff to see checkin too)
   const visibleItems = navItems.filter((item) => {
     if (item.id === 'checkin') {
       return can('checkin:scan') || can('checkin:zone_scan') || can('checkin:manual');
     }
-    if (!item.permission) return true;
-    return can(item.permission);
+    return !item.permission || can(item.permission);
   });
 
-  const currentNav = navItems.find((n) => n.id === activePage);
+  const currentNav = isEventPage
+    ? { label: lang === 'ka' ? 'ღონისძიება' : 'Event' }
+    : navItems.find((item) => item.id === activePage);
+  const groupLabels: Record<NavGroup, string> = {
+    overview: lang === 'ka' ? 'მიმოხილვა' : 'Overview',
+    event: lang === 'ka' ? 'ღონისძიების მართვა' : 'Event workspace',
+    manage: lang === 'ka' ? 'ადმინისტრირება' : 'Administration',
+  };
+  const pageDescriptions: Record<PageId, string> = {
+    dashboard: lang === 'ka' ? 'დღის მთავარი სურათი და სწრაფი მოქმედებები' : 'Today at a glance and quick actions',
+    events: lang === 'ka' ? 'შექმენით, დაგეგმეთ და მართეთ ღონისძიებები' : 'Create, plan and manage events',
+    'event-dashboard': lang === 'ka' ? 'ცოცხალი სტატისტიკა და ოპერაციული მდგომარეობა' : 'Live stats and operational status',
+    guests: lang === 'ka' ? 'სტუმრები, სიები და იმპორტი' : 'Guests, lists and imports',
+    categories: lang === 'ka' ? 'ბილეთების ტიპები, ფასები და ლიმიტები' : 'Ticket types, prices and limits',
+    tickets: lang === 'ka' ? 'QR ბილეთების შექმნა და გაცემა' : 'Create and issue QR passes',
+    studio: lang === 'ka' ? 'მოსაწვევების ვიზუალური რედაქტორი' : 'Visual invitation editor',
+    gallery: lang === 'ka' ? 'შაბლონები და მომზადებული დიზაინები' : 'Templates and prepared designs',
+    checkin: lang === 'ka' ? 'ერთი სკანერი ყველა ღონისძიების ბილეთისა და მოსაწვევისთვის' : 'One scanner for every event, ticket and invitation',
+    access: lang === 'ka' ? 'გეითები, VIP და დახურული ზონები' : 'Gates, VIP and restricted zones',
+    staff: lang === 'ka' ? 'გუნდი, როლები და უფლებები' : 'Team, roles and permissions',
+    logs: lang === 'ka' ? 'შესვლისა და სისტემური მოქმედებების ისტორია' : 'Entry and system activity history',
+    reports: lang === 'ka' ? 'დასწრება, გამტარობა და ექსპორტი' : 'Attendance, throughput and exports',
+    invites: lang === 'ka' ? 'ერთი ლინკი, პირადი QR მოსაწვევები' : 'One link, personal QR invitations',
+    settings: lang === 'ka' ? 'პროფილი, ორგანიზაცია და ინტეგრაციები' : 'Profile, organization and integrations',
+  };
+
+  const navigate = (page: PageId) => {
+    onNavigate(page);
+    setMobileNavOpen(false);
+  };
 
   const renderSidebarContent = () => (
-    <div className="flex flex-col h-full">
-      <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-        <span className="text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0">
-          EventFlow
-        </span>
-        <button
-          type="button"
-          aria-label="Close navigation"
-          onClick={() => setMobileNavOpen(false)}
-          className="lg:hidden p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
-        >
-          <X className="w-5 h-5" />
+    <div className="flex h-full flex-col">
+      <div className="flex h-17 items-center justify-between px-4">
+        <button type="button" onClick={() => navigate('dashboard')} className="flex items-center gap-3 rounded-xl text-left">
+          <span className="grid h-9 w-9 place-items-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-lg shadow-indigo-600/20">
+            <CalendarCheck2 className="h-4.5 w-4.5" />
+          </span>
+          <span>
+            <span className="block text-base font-extrabold tracking-tight text-slate-950 dark:text-white">EventFlow</span>
+            <span className="block text-[10px] font-semibold uppercase tracking-[0.16em] text-slate-400">Event OS</span>
+          </span>
+        </button>
+        <button type="button" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} className="icon-button h-9 w-9 border-0 lg:hidden">
+          <X className="h-4 w-4" />
         </button>
       </div>
 
-      {/* Active Event Switcher */}
-      <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-        <label htmlFor="sidebar-event-select" className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
-          {t.common.selectEvent}
-        </label>
-        <select
-          id="sidebar-event-select"
-          value={selectedEventId}
-          onChange={(e) => setSelectedEventId(e.target.value)}
-          className="w-full rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-2 text-xs font-medium text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-600"
-        >
-          {events.length === 0 && <option value="">—</option>}
-          {events.map((ev) => (
-            <option key={ev.id} value={ev.id}>
-              {ev.name}
-            </option>
-          ))}
-        </select>
-      </div>
-
-      <nav aria-label="Primary Navigation" className="flex-1 overflow-y-auto px-3 py-3 space-y-1">
-        {visibleItems.map((item) => {
-          const Icon = item.icon;
-          const active = activePage === item.id;
+      <nav aria-label="Primary Navigation" className="flex-1 overflow-y-auto px-3 pb-3">
+        {(['overview', 'event', 'manage'] as NavGroup[]).map((group) => {
+          const items = visibleItems.filter((item) => item.group === group);
+          if (items.length === 0) return null;
           return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                onNavigate(item.id);
-                setMobileNavOpen(false);
-              }}
-              className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
-                active
-                  ? 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800/70 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              <Icon className="w-4 h-4 shrink-0" />
-              <span className="truncate">{item.label}</span>
-            </button>
+            <div key={group} className="mb-4">
+              <p className="mb-1 px-2 text-[10px] font-bold uppercase tracking-[0.14em] text-slate-400">{groupLabels[group]}</p>
+              <div className="space-y-0.5">
+                {items.map((item) => {
+                  const Icon = item.icon;
+                  const active = activePage === item.id || (item.id === 'events' && isEventPage);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-current={active ? 'page' : undefined}
+                      onClick={() => navigate(item.id)}
+                      className={`group relative flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[13px] font-semibold transition ${
+                        active
+                          ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300'
+                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-white'
+                      }`}
+                    >
+                      <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-400 group-hover:text-slate-600 dark:group-hover:text-slate-200'}`} />
+                      <span className="truncate">{item.label}</span>
+                      {active && <span className="absolute right-2 h-1.5 w-1.5 rounded-full bg-indigo-500" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           );
         })}
       </nav>
 
-      {/* Account Footer */}
-      <div className="p-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-        <div className="min-w-0">
-          <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-            {user?.fullName}
-          </p>
-          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-            {user ? t.roles[user.orgRoleCode] : ''} · {user?.organizationName}
-          </p>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setLang(lang === 'ka' ? 'en' : 'ka')}
-            className="flex-1 rounded-lg border border-slate-200 dark:border-slate-700 py-1.5 px-2 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-          >
-            {lang === 'ka' ? 'ENG' : 'ქარ'}
+      <div className="border-t border-slate-200/80 p-3 dark:border-slate-800">
+        <button type="button" onClick={() => navigate('settings')} className="mb-2 flex w-full items-center gap-3 rounded-xl p-2 text-left transition hover:bg-slate-100 dark:hover:bg-slate-800/70">
+          <span className="grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-slate-900 text-xs font-bold text-white dark:bg-slate-700">
+            {(user?.fullName || 'EF').trim().slice(0, 1).toUpperCase()}
+          </span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-xs font-bold text-slate-900 dark:text-slate-100">{user?.fullName}</span>
+            <span className="block truncate text-[10px] text-slate-500 dark:text-slate-400">{user ? t.roles[user.orgRoleCode] : ''}</span>
+          </span>
+        </button>
+        <div className="grid grid-cols-3 gap-1.5">
+          <button type="button" onClick={() => setLang(lang === 'ka' ? 'en' : 'ka')} className="icon-button h-9 w-full text-[11px] font-bold" aria-label="Change language">
+            {lang === 'ka' ? 'EN' : 'ქარ'}
           </button>
-          <button
-            type="button"
-            aria-label="Toggle dark mode"
-            onClick={toggleTheme}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            {theme === 'light' ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
+          <button type="button" onClick={toggleTheme} className="icon-button h-9 w-full" aria-label="Toggle dark mode">
+            {theme === 'light' ? <Moon className="h-4 w-4" /> : <Sun className="h-4 w-4" />}
           </button>
-          <button
-            type="button"
-            aria-label={t.auth.logoutBtn}
-            onClick={logout}
-            className="rounded-lg border border-slate-200 dark:border-slate-700 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950/40"
-          >
-            <LogOut className="w-4 h-4" />
+          <button type="button" onClick={logout} className="icon-button h-9 w-full hover:border-red-200 hover:bg-red-50 hover:text-red-600 dark:hover:border-red-900 dark:hover:bg-red-950/40" aria-label={t.auth.logoutBtn}>
+            <LogOut className="h-4 w-4" />
           </button>
         </div>
       </div>
@@ -200,90 +195,56 @@ export const AppShell: React.FC<{
   );
 
   return (
-    <div className="min-h-screen flex bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-        <div className="sticky top-0 h-screen">{renderSidebarContent()}</div>
+    <div className="min-h-screen text-slate-900 dark:text-slate-100 lg:flex">
+      <aside className="fixed inset-y-0 left-0 z-40 hidden w-65 border-r border-slate-200/80 bg-white/95 backdrop-blur-xl dark:border-slate-800 dark:bg-slate-900/95 lg:block">
+        {renderSidebarContent()}
       </aside>
 
-      {/* Mobile Drawer */}
       {mobileNavOpen && (
-        <div className="fixed inset-0 z-50 lg:hidden flex">
-          <div
-            className="fixed inset-0 bg-slate-950/60"
-            onClick={() => setMobileNavOpen(false)}
-          />
-          <aside className="relative w-72 max-w-[85vw] bg-white dark:bg-slate-900 h-full shadow-xl z-10">
-            {renderSidebarContent()}
-          </aside>
+        <div className="fixed inset-0 z-50 flex lg:hidden">
+          <button type="button" aria-label="Close navigation" className="fixed inset-0 bg-slate-950/65 backdrop-blur-sm" onClick={() => setMobileNavOpen(false)} />
+          <aside className="relative h-full w-72 max-w-[88vw] bg-white shadow-2xl dark:bg-slate-900">{renderSidebarContent()}</aside>
         </div>
       )}
 
-      {/* Main Content Area */}
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div className="min-w-0 flex-1 lg:pl-65">
         {!online && (
-          <div
-            role="status"
-            className="bg-red-600 text-white px-4 py-2 text-xs font-medium flex items-center justify-center gap-2"
-          >
-            <WifiOff className="w-4 h-4" />
+          <div role="status" className="flex items-center justify-center gap-2 bg-red-600 px-4 py-2 text-xs font-semibold text-white">
+            <WifiOff className="h-4 w-4" />
             <span>{t.common.offline}</span>
           </div>
         )}
 
-        {/* Top Bar (Clean 3-Zone Contract) */}
-        <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              aria-label="Open menu"
-              onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-2 -ml-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            <h1 className="text-base font-semibold tracking-tight truncate">
-              {currentNav?.label || 'EventFlow'}
-            </h1>
-          </div>
-
-          <div className="hidden md:flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 truncate">
-            <span>{events.find((e) => e.id === selectedEventId)?.name || ''}</span>
-            {selectedEventId && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span>{events.find((e) => e.id === selectedEventId)?.venue_name}</span>
-              </>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2 shrink-0">
-            {(can('checkin:scan') || can('checkin:zone_scan')) && activePage !== 'checkin' && (
-              <button
-                type="button"
-                aria-label={t.nav.checkin}
-                onClick={() => onNavigate('checkin')}
-                className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 px-3 sm:px-3.5 py-2 text-xs font-semibold text-white whitespace-nowrap shrink-0 transition-colors"
-              >
-                <QrCode className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{t.nav.checkin}</span>
+        <header className="sticky top-0 z-30 border-b border-slate-200/80 bg-white/85 px-4 py-3 backdrop-blur-xl dark:border-slate-800 dark:bg-slate-950/80 sm:px-6 lg:px-8">
+          <div className="mx-auto flex max-w-[1540px] items-center justify-between gap-4">
+            <div className="flex min-w-0 items-center gap-3">
+              <button type="button" aria-label="Open menu" onClick={() => setMobileNavOpen(true)} className="icon-button border-0 lg:hidden">
+                <Menu className="h-5 w-5" />
               </button>
-            )}
-            {activePage === 'checkin' && can('report:view') && (
-              <button
-                type="button"
-                aria-label={t.nav.eventDashboard}
-                onClick={() => onNavigate('event-dashboard')}
-                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-700 px-3 sm:px-3.5 py-2 text-xs font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-              >
-                <BarChart3 className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">{t.nav.eventDashboard}</span>
-              </button>
-            )}
+              <div className="min-w-0">
+                <h1 className="truncate text-base font-extrabold tracking-tight sm:text-lg">{currentNav?.label || 'EventFlow'}</h1>
+                <p className="hidden truncate text-xs text-slate-500 dark:text-slate-400 sm:block">{pageDescriptions[activePage]}</p>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-2">
+              {(can('checkin:scan') || can('checkin:zone_scan')) && activePage !== 'checkin' && !isEventPage && (
+                <button type="button" onClick={() => navigate('checkin')} className="btn-primary px-3 sm:px-4" aria-label={t.nav.checkin}>
+                  <QrCode className="h-4 w-4" />
+                  <span className="hidden sm:inline">{lang === 'ka' ? 'სკანერი' : 'Scanner'}</span>
+                </button>
+              )}
+              {activePage === 'checkin' && can('report:view') && (
+                <button type="button" onClick={() => navigate('event-dashboard')} className="btn-secondary px-3 sm:px-4" aria-label={t.nav.eventDashboard}>
+                  <BarChart3 className="h-4 w-4" />
+                  <span className="hidden sm:inline">{t.nav.eventDashboard}</span>
+                </button>
+              )}
+            </div>
           </div>
         </header>
 
-        <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">{children}</main>
+        <main className="mx-auto w-full max-w-[1540px] p-4 sm:p-6 lg:p-8">{children}</main>
       </div>
     </div>
   );

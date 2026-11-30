@@ -1,4 +1,5 @@
 import express, { Request, Response } from 'express';
+import { GoogleGenAI } from '@google/genai';
 import { DatabaseSync } from 'node:sqlite';
 import QRCode from 'qrcode';
 import { z } from 'zod';
@@ -26,6 +27,8 @@ import {
   verifyPassword,
 } from './crypto';
 import { runInTransaction } from './db';
+import { registerAdminInviteRoutes, registerPublicInviteRoutes } from './inviteRoutes';
+import { registerWorkspaceRoutes } from './workspaceRoutes';
 import { getEventLiveStats } from './services/analyticsService';
 import {
   CheckinError,
@@ -83,6 +86,145 @@ export function createApiRouter(db: DatabaseSync) {
   // Healthcheck
   router.get('/health', (_req, res) => {
     res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  });
+
+  // Google AI Studio / Gemini is intentionally server-side so the API key is
+  // never included in the browser bundle or returned to authenticated users.
+  router.get('/ai/status', requireAuth, (_req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+    res.json({
+      configured: Boolean(apiKey),
+      provider: 'Google AI Studio',
+      model: process.env.GEMINI_MODEL || 'gemini-flash-latest',
+    });
+  });
+
+  router.post('/ai/event-draft', requireAuth, async (req: AuthedRequest, res) => {
+    const auth = req.auth!;
+    const canUseEventAi =
+      hasPermission(auth.orgRoleCode, 'event:create', auth.customGrants, auth.customRevokes) ||
+      hasPermission(auth.orgRoleCode, 'event:edit', auth.customGrants, auth.customRevokes);
+    if (!canUseEventAi) {
+      return res.status(403).json({ error: 'არასაკმარისი უფლებები AI ასისტენტის გამოსაყენებლად' });
+    }
+
+    if (!checkRateLimit(`ai-event-draft:${auth.id}`, 10, 60_000)) {
+      return res.status(429).json({ error: 'AI მოთხოვნების ლიმიტი ამოიწურა. სცადეთ ერთ წუთში.' });
+    }
+
+    const schema = z.object({
+      brief: z.string().trim().min(10).max(1500),
+      language: z.enum(['ka', 'en']).default('ka'),
+      current: z
+        .object({
+          name: z.string().max(160).optional(),
+          description: z.string().max(2000).optional(),
+          venueName: z.string().max(160).optional(),
+          location: z.string().max(240).optional(),
+          totalCapacity: z.number().int().min(1).max(1_000_000).optional(),
+        })
+        .optional(),
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'AI დავალება უნდა შეიცავდეს მინიმუმ 10 სიმბოლოს' });
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({
+        error: 'Google AI Studio არ არის დაკავშირებული. სერვერზე დაამატეთ GEMINI_API_KEY.',
+        code: 'AI_NOT_CONFIGURED',
+      });
+    }
+
+    const outputSchema = z.object({
+      name: z.string().min(2).max(160),
+      description: z.string().min(20).max(1200),
+      venueName: z.string().min(2).max(160),
+      location: z.string().min(2).max(240),
+      totalCapacity: z.number().int().min(20).max(1_000_000),
+      estimatedAttendees: z.number().int().min(1).max(1_000_000),
+      hasVip: z.boolean(),
+      generalQuantity: z.number().int().min(1).max(1_000_000),
+      vipQuantity: z.number().int().min(0).max(1_000_000),
+      generalPriceGel: z.number().min(0).max(100_000),
+      vipPriceGel: z.number().min(0).max(100_000),
+    });
+
+    try {
+      const ai = new GoogleGenAI({ apiKey });
+      const response = await ai.models.generateContent({
+        model: process.env.GEMINI_MODEL || 'gemini-flash-latest',
+        contents: JSON.stringify({
+          request: parsed.data.brief,
+          existingDraft: parsed.data.current || null,
+          currency: 'GEL',
+          market: 'Georgia',
+        }),
+        config: {
+          abortSignal: AbortSignal.timeout(30_000),
+          temperature: 0.65,
+          maxOutputTokens: 1200,
+          responseMimeType: 'application/json',
+          responseJsonSchema: {
+            type: 'object',
+            additionalProperties: false,
+            required: [
+              'name',
+              'description',
+              'venueName',
+              'location',
+              'totalCapacity',
+              'estimatedAttendees',
+              'hasVip',
+              'generalQuantity',
+              'vipQuantity',
+              'generalPriceGel',
+              'vipPriceGel',
+            ],
+            properties: {
+              name: { type: 'string' },
+              description: { type: 'string' },
+              venueName: { type: 'string' },
+              location: { type: 'string' },
+              totalCapacity: { type: 'integer' },
+              estimatedAttendees: { type: 'integer' },
+              hasVip: { type: 'boolean' },
+              generalQuantity: { type: 'integer' },
+              vipQuantity: { type: 'integer' },
+              generalPriceGel: { type: 'number' },
+              vipPriceGel: { type: 'number' },
+            },
+          },
+          systemInstruction:
+            parsed.data.language === 'ka'
+              ? 'შენ ხარ გამოცდილი ღონისძიებების პროდიუსერი საქართველოში. დააბრუნე რეალისტური, მოკლე და გამართული ქართული ტექსტი. რიცხვები უნდა იყოს პრაქტიკული და ბილეთების რაოდენობა არ უნდა აღემატებოდეს ტევადობას.'
+              : 'You are an experienced event producer in Georgia. Return concise, polished English copy and realistic operational numbers. Ticket quantities must not exceed capacity.',
+        },
+      });
+
+      const json = response.text ? JSON.parse(response.text) : null;
+      const draft = outputSchema.parse(json);
+      const totalCapacity = draft.totalCapacity;
+      const vipQuantity = draft.hasVip ? Math.min(draft.vipQuantity, totalCapacity) : 0;
+      const generalQuantity = Math.min(draft.generalQuantity, Math.max(1, totalCapacity - vipQuantity));
+
+      res.json({
+        draft: {
+          ...draft,
+          totalCapacity,
+          estimatedAttendees: Math.min(draft.estimatedAttendees, totalCapacity),
+          vipQuantity,
+          generalQuantity,
+          vipPriceGel: draft.hasVip ? draft.vipPriceGel : 0,
+        },
+        model: process.env.GEMINI_MODEL || 'gemini-flash-latest',
+      });
+    } catch (error) {
+      console.error('Gemini event draft failed:', error instanceof Error ? error.message : error);
+      res.status(502).json({ error: 'AI ასისტენტმა პასუხი ვერ მოამზადა. სცადეთ ხელახლა.' });
+    }
   });
 
   // Setup status
@@ -2203,6 +2345,12 @@ export function createApiRouter(db: DatabaseSync) {
 
     res.json({ stats, unusedInvitations, guestListAttendance });
   });
+
+  // Public invitation registration (no login) + admin invitation management
+  registerPublicInviteRoutes(router, db);
+  registerAdminInviteRoutes(router, db, requireAuth, (eventId) => broadcastEventUpdate(db, eventId));
+  // Universal scanner + event summary
+  registerWorkspaceRoutes(router, db, requireAuth, (eventId) => broadcastEventUpdate(db, eventId));
 
   return router;
 }

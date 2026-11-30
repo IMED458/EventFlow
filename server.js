@@ -55,6 +55,33 @@ function runMigrations(db) {
     }
     db.prepare("INSERT INTO schema_migrations (id) VALUES (?)").run("002_event_has_vip");
   }
+  const appliedPublicInvites = db.prepare("SELECT id FROM schema_migrations WHERE id = ?").get("003_public_invites");
+  if (!appliedPublicInvites) {
+    runInTransaction(db, () => {
+      addColumnIfMissing(db, "events", "invite_enabled", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "events", "invite_token", "TEXT");
+      addColumnIfMissing(db, "events", "invite_template_id", "TEXT");
+      addColumnIfMissing(db, "events", "invite_category_id", "TEXT");
+      addColumnIfMissing(db, "events", "invite_total_limit", "INTEGER NOT NULL DEFAULT 0");
+      addColumnIfMissing(db, "events", "invite_max_per_phone", "INTEGER NOT NULL DEFAULT 4");
+      addColumnIfMissing(db, "events", "invite_reg_start", "TEXT");
+      addColumnIfMissing(db, "events", "invite_reg_deadline", "TEXT");
+      addColumnIfMissing(db, "events", "invite_status", "TEXT NOT NULL DEFAULT 'active'");
+      addColumnIfMissing(db, "events", "invite_sms_required", "INTEGER NOT NULL DEFAULT 1");
+      addColumnIfMissing(db, "passes", "registration_id", "TEXT REFERENCES invitation_registrations(id) ON DELETE SET NULL");
+      addColumnIfMissing(db, "passes", "issue_source", "TEXT NOT NULL DEFAULT 'admin'");
+      addColumnIfMissing(db, "passes", "revoked_by", "TEXT");
+      const sql = fs.readFileSync(path.resolve(process.cwd(), "migrations/003_public_invites.sql"), "utf8");
+      db.exec(sql);
+      db.prepare("INSERT INTO schema_migrations (id) VALUES (?)").run("003_public_invites");
+    });
+  }
+}
+function addColumnIfMissing(db, table, column, definition) {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all();
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
 }
 function runInTransaction(db, fn) {
   db.exec("BEGIN IMMEDIATE");
@@ -73,8 +100,9 @@ function runInTransaction(db, fn) {
 
 // src/server/routes.ts
 import express from "express";
-import QRCode from "qrcode";
-import { z } from "zod";
+import { GoogleGenAI } from "@google/genai";
+import QRCode2 from "qrcode";
+import { z as z3 } from "zod";
 
 // src/lib/domain.ts
 var ALL_PERMISSIONS = [
@@ -267,6 +295,16 @@ function validateInventoryAllocation(totalQuantity, issuedQuantity, requestedQua
   return { ok: true, remaining: remaining - requestedQuantity };
 }
 function evaluateScanAccess(input) {
+  if (input.passExists && input.passEventId === input.selectedEventId && (input.passStatus === "revoked" || input.passStatus === "voided")) {
+    return {
+      status: "REVOKED",
+      canAdmit: false,
+      canReenter: false,
+      remainingAdmissions: 0,
+      usedAdmissions: input.usedAdmissions ?? 0,
+      allowedAdmissions: input.allowedAdmissions ?? 1
+    };
+  }
   if (!input.passExists || input.credentialActive === false) {
     return {
       status: "INVALID",
@@ -627,150 +665,93 @@ function getEffectivePermissionList(ctx) {
   return Array.from(resolveEffectivePermissions(ctx.orgRoleCode, ctx.customGrants, ctx.customRevokes));
 }
 
-// src/server/services/analyticsService.ts
-function getEventLiveStats(db, eventId) {
-  const event = db.prepare("SELECT id, name, total_capacity, estimated_attendees, status, auto_admit_on_scan FROM events WHERE id = ?").get(eventId);
-  if (!event) return null;
-  const passAgg = db.prepare(`
-      SELECT
-        COUNT(CASE WHEN status = 'active' THEN 1 END) as active_passes,
-        COUNT(CASE WHEN status = 'revoked' THEN 1 END) as revoked_passes,
-        COALESCE(SUM(CASE WHEN status = 'active' THEN allowed_admissions ELSE 0 END), 0) as expected_attendees,
-        COUNT(CASE WHEN status = 'active' AND used_admissions > 0 THEN 1 END) as unique_passes_used
-      FROM passes
-      WHERE event_id = ?
-    `).get(eventId);
-  const admAgg = db.prepare(`
-      SELECT
-        COALESCE(SUM(people_count), 0) as total_people_admitted,
-        COALESCE(SUM(CASE WHEN method = 'qr' THEN people_count ELSE 0 END), 0) as qr_admissions,
-        COALESCE(SUM(CASE WHEN method = 'manual' THEN people_count ELSE 0 END), 0) as manual_admissions
-      FROM admission_transactions
-      WHERE event_id = ?
-    `).get(eventId);
-  const totalExpected = Number(passAgg.expected_attendees || 0);
-  const totalAdmitted = Math.max(0, Number(admAgg.total_people_admitted || 0));
-  const categoryRows = db.prepare(`
-      SELECT
-        tc.id,
-        tc.name,
-        tc.color,
-        tc.total_quantity,
-        tc.price_gel,
-        tc.max_admissions_per_pass,
-        COUNT(CASE WHEN p.status = 'active' THEN 1 END) as issued_count,
-        COUNT(CASE WHEN p.status = 'revoked' THEN 1 END) as revoked_count,
-        COUNT(CASE WHEN p.status = 'active' AND p.used_admissions > 0 THEN 1 END) as unique_used_count,
-        COALESCE(SUM(CASE WHEN p.status = 'active' THEN p.used_admissions ELSE 0 END), 0) as checked_in_people,
-        COALESCE(SUM(CASE WHEN p.status = 'active' THEN p.allowed_admissions ELSE 0 END), 0) as expected_people
-      FROM ticket_categories tc
-      LEFT JOIN passes p ON p.category_id = tc.id
-      WHERE tc.event_id = ?
-      GROUP BY tc.id
-      ORDER BY tc.total_quantity DESC
-    `).all(eventId);
-  const totalAllocated = categoryRows.reduce((s, r) => s + Number(r.total_quantity || 0), 0);
-  const byGate = db.prepare(`
-      SELECT
-        COALESCE(eg.id, 'unassigned') as gate_id,
-        COALESCE(eg.name, '\u10E1\u10E2\u10D0\u10DC\u10D3\u10D0\u10E0\u10E2\u10E3\u10DA\u10D8 \u10E8\u10D4\u10E1\u10D0\u10E1\u10D5\u10DA\u10D4\u10DA\u10D8') as gate_name,
-        COALESCE(SUM(at.people_count), 0) as people_admitted,
-        COUNT(CASE WHEN at.action_type = 'admit' AND at.status = 'committed' THEN 1 END) as scan_count
-      FROM admission_transactions at
-      LEFT JOIN entry_gates eg ON eg.id = at.gate_id
-      WHERE at.event_id = ?
-      GROUP BY gate_id, gate_name
-      ORDER BY people_admitted DESC
-    `).all(eventId);
-  const byOperator = db.prepare(`
-      SELECT
-        COALESCE(u.id, 'system') as operator_id,
-        COALESCE(u.full_name, 'System') as operator_name,
-        COALESCE(SUM(at.people_count), 0) as people_admitted,
-        COUNT(CASE WHEN at.action_type = 'admit' AND at.status = 'committed' THEN 1 END) as checkins_count
-      FROM admission_transactions at
-      LEFT JOIN users u ON u.id = at.operator_user_id
-      WHERE at.event_id = ?
-      GROUP BY operator_id, operator_name
-      ORDER BY people_admitted DESC
-    `).all(eventId);
-  const byHour = db.prepare(`
-      SELECT
-        substr(created_at, 1, 13) || ':00' as hour_bucket,
-        COALESCE(SUM(people_count), 0) as people_admitted
-      FROM admission_transactions
-      WHERE event_id = ?
-      GROUP BY hour_bucket
-      ORDER BY hour_bucket ASC
-    `).all(eventId);
-  const scanAttemptCounts = db.prepare(`
-      SELECT
-        COUNT(CASE WHEN result_code = 'INVALID' THEN 1 END) as invalid_attempts,
-        COUNT(CASE WHEN result_code = 'REVOKED' THEN 1 END) as revoked_attempts,
-        COUNT(CASE WHEN result_code IN ('ALREADY_USED', 'WRONG_ZONE', 'WRONG_GATE', 'WRONG_EVENT', 'EXPIRED') THEN 1 END) as denied_attempts
-      FROM scan_attempts
-      WHERE event_id = ?
-    `).get(eventId);
-  const zoneActivity = db.prepare(`
-      SELECT
-        az.id as zone_id,
-        az.name as zone_name,
-        az.capacity as zone_capacity,
-        az.is_restricted,
-        COUNT(CASE WHEN azl.direction = 'entry' AND azl.result = 'granted' THEN 1 END) as entries,
-        COUNT(CASE WHEN azl.direction = 'exit' AND azl.result = 'granted' THEN 1 END) as exits,
-        COUNT(CASE WHEN azl.result = 'denied' THEN 1 END) as denied
-      FROM access_zones az
-      LEFT JOIN access_zone_logs azl ON azl.zone_id = az.id
-      WHERE az.event_id = ?
-      GROUP BY az.id
-      ORDER BY az.is_restricted ASC, az.name ASC
-    `).all(eventId);
+// src/server/inviteRoutes.ts
+import QRCode from "qrcode";
+import { z } from "zod";
+
+// src/lib/phone.ts
+var DEFAULT_COUNTRY_CODE = "995";
+function normalizePhone(input, defaultCountryCode = DEFAULT_COUNTRY_CODE) {
+  if (typeof input !== "string") return null;
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const hasPlus = trimmed.startsWith("+");
+  let digits = trimmed.replace(/\D/g, "");
+  if (!digits) return null;
+  if (hasPlus) {
+  } else if (digits.startsWith("00")) {
+    digits = digits.slice(2);
+  } else if (digits.startsWith(defaultCountryCode) && digits.length === defaultCountryCode.length + 9) {
+  } else if (defaultCountryCode === "995" && digits.length === 10 && digits.startsWith("0")) {
+    digits = defaultCountryCode + digits.slice(1);
+  } else if (defaultCountryCode === "995" && digits.length === 9) {
+    digits = defaultCountryCode + digits;
+  } else {
+    return null;
+  }
+  if (digits.startsWith("995")) {
+    if (digits.length !== 12) return null;
+  } else if (digits.length < 8 || digits.length > 15) {
+    return null;
+  }
+  return `+${digits}`;
+}
+function maskPhone(e164) {
+  if (!e164) return "";
+  if (e164.startsWith("+995") && e164.length === 13) {
+    return `+995 ${e164.slice(4, 7)} *** ${e164.slice(10)}`;
+  }
+  if (e164.length <= 6) return e164;
+  return `${e164.slice(0, 4)} *** ${e164.slice(-3)}`;
+}
+
+// src/server/sms.ts
+function getSmsProviderName() {
+  return (process.env.SMS_PROVIDER || "test").toLowerCase();
+}
+async function sendOtpSms(phoneE164, code, eventName) {
+  const provider = getSmsProviderName();
+  const text = `${code} \u2014 ${eventName} \u10DB\u10DD\u10E1\u10D0\u10EC\u10D5\u10D4\u10D5\u10D8\u10E1 \u10D9\u10DD\u10D3\u10D8 / invitation code. 5 \u10EC\u10D7.`;
+  if (provider === "twilio") {
+    const sid = process.env.TWILIO_ACCOUNT_SID;
+    const token = process.env.TWILIO_AUTH_TOKEN;
+    const from = process.env.TWILIO_FROM_NUMBER;
+    if (!sid || !token || !from) throw new Error("SMS provider is not configured (TWILIO_*)");
+    const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${sid}/Messages.json`, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${sid}:${token}`).toString("base64")}`,
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: new URLSearchParams({ To: phoneE164, From: from, Body: text }).toString(),
+      signal: AbortSignal.timeout(1e4)
+    });
+    if (!res.ok) throw new Error(`SMS delivery failed (${res.status})`);
+    return { delivered: true, provider };
+  }
+  if (provider === "smsoffice") {
+    const key = process.env.SMSOFFICE_API_KEY;
+    const sender = process.env.SMSOFFICE_SENDER || "EventFlow";
+    if (!key) throw new Error("SMS provider is not configured (SMSOFFICE_API_KEY)");
+    const params = new URLSearchParams({
+      key,
+      destination: phoneE164.replace("+", ""),
+      sender,
+      content: text,
+      urgent: "true"
+    });
+    const res = await fetch(`https://smsoffice.ge/api/v2/send/?${params.toString()}`, {
+      signal: AbortSignal.timeout(1e4)
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || body.Success === false) throw new Error("SMS delivery failed");
+    return { delivered: true, provider };
+  }
+  console.log(`[sms:test] OTP for ${phoneE164.slice(0, 7)}***: ${code}`);
   return {
-    eventId: String(event.id),
-    eventName: String(event.name),
-    status: String(event.status),
-    autoAdmitOnScan: event.auto_admit_on_scan === 1,
-    totalCapacity: Number(event.total_capacity || 0),
-    totalAllocated,
-    totalIssuedPasses: Number(passAgg.active_passes || 0),
-    totalRevokedPasses: Number(passAgg.revoked_passes || 0),
-    totalExpectedAttendees: totalExpected,
-    uniquePassesUsed: Number(passAgg.unique_passes_used || 0),
-    totalPeopleAdmitted: totalAdmitted,
-    remainingAdmissionAllowances: Math.max(0, totalExpected - totalAdmitted),
-    remainingCapacity: Math.max(0, Number(event.total_capacity || 0) - totalAdmitted),
-    qrAdmissions: Math.max(0, Number(admAgg.qr_admissions || 0)),
-    manualAdmissions: Math.max(0, Number(admAgg.manual_admissions || 0)),
-    invalidScanAttempts: Number(scanAttemptCounts.invalid_attempts || 0),
-    revokedPassAttempts: Number(scanAttemptCounts.revoked_attempts || 0),
-    deniedEntries: Number(scanAttemptCounts.denied_attempts || 0),
-    byCategory: categoryRows.map((r) => ({
-      id: String(r.id),
-      name: String(r.name),
-      color: String(r.color),
-      totalQuantity: Number(r.total_quantity),
-      issuedCount: Number(r.issued_count),
-      remainingCount: Math.max(0, Number(r.total_quantity) - Number(r.issued_count)),
-      revokedCount: Number(r.revoked_count),
-      uniqueUsedCount: Number(r.unique_used_count),
-      checkedInPeople: Number(r.checked_in_people),
-      expectedPeople: Number(r.expected_people),
-      priceGel: Number(r.price_gel || 0)
-    })),
-    byGate,
-    byOperator,
-    byHour,
-    zoneActivity: zoneActivity.map((z2) => ({
-      zoneId: String(z2.zone_id),
-      zoneName: String(z2.zone_name),
-      capacity: Number(z2.zone_capacity),
-      isRestricted: z2.is_restricted === 1,
-      entries: Number(z2.entries),
-      exits: Number(z2.exits),
-      currentOccupancy: Math.max(0, Number(z2.entries) - Number(z2.exits)),
-      denied: Number(z2.denied)
-    }))
+    delivered: false,
+    provider: "test",
+    devCode: process.env.NODE_ENV === "production" ? void 0 : code
   };
 }
 
@@ -782,9 +763,9 @@ function statusMessages(status) {
     case "PARTIALLY_USED":
       return { ka: "\u10DC\u10D0\u10EC\u10D8\u10DA\u10DD\u10D1\u10E0\u10D8\u10D5 \u10D2\u10D0\u10DB\u10DD\u10E7\u10D4\u10DC\u10D4\u10D1\u10E3\u10DA\u10D8 \u10EF\u10D2\u10E3\u10E4\u10E3\u10E0\u10D8 \u10D1\u10D8\u10DA\u10D4\u10D7\u10D8", en: "Partially used group pass" };
     case "ALREADY_USED":
-      return { ka: "\u10D1\u10D8\u10DA\u10D4\u10D7\u10D8 \u10E3\u10D9\u10D5\u10D4 \u10D2\u10D0\u10DB\u10DD\u10E7\u10D4\u10DC\u10D4\u10D1\u10E3\u10DA\u10D8\u10D0", en: "Ticket already used" };
+      return { ka: "\u10D4\u10E1 \u10D1\u10D8\u10DA\u10D4\u10D7\u10D8 / \u10DB\u10DD\u10E1\u10D0\u10EC\u10D5\u10D4\u10D5\u10D8 \u10E3\u10D9\u10D5\u10D4 \u10D2\u10D0\u10DB\u10DD\u10E7\u10D4\u10DC\u10D4\u10D1\u10E3\u10DA\u10D8\u10D0", en: "This invitation has already been used." };
     case "REVOKED":
-      return { ka: "\u10D1\u10D8\u10DA\u10D4\u10D7\u10D8 \u10D2\u10D0\u10E3\u10E5\u10DB\u10D4\u10D1\u10E3\u10DA\u10D8\u10D0", en: "Ticket has been revoked" };
+      return { ka: "\u10D2\u10D0\u10E3\u10E5\u10DB\u10D4\u10D1\u10E3\u10DA\u10D8\u10D0 \u10DD\u10E0\u10D2\u10D0\u10DC\u10D8\u10D6\u10D0\u10E2\u10DD\u10E0\u10D8\u10E1 \u10DB\u10D8\u10D4\u10E0", en: "This invitation has been cancelled by the organizer." };
     case "WRONG_EVENT":
       return { ka: "\u10D4\u10E1 \u10D1\u10D8\u10DA\u10D4\u10D7\u10D8 \u10D4\u10D9\u10E3\u10D7\u10D5\u10DC\u10D8\u10E1 \u10E1\u10EE\u10D5\u10D0 \u10E6\u10DD\u10DC\u10D8\u10E1\u10EB\u10D8\u10D4\u10D1\u10D0\u10E1", en: "This ticket belongs to another event" };
     case "WRONG_ZONE":
@@ -912,7 +893,7 @@ function verifyQrForEvent(db, input) {
     `).get(String(qrRow.id));
   const zoneNames = allowedZones.length > 0 ? db.prepare(
     `SELECT name FROM access_zones WHERE id IN (${allowedZones.map(() => "?").join(",")})`
-  ).all(...allowedZones).map((z2) => z2.name) : [];
+  ).all(...allowedZones).map((z4) => z4.name) : [];
   const msg = statusMessages(evaluation.status);
   if (!evaluation.canAdmit) {
     db.prepare(`
@@ -955,10 +936,11 @@ function verifyQrForEvent(db, input) {
   };
 }
 var CheckinError = class extends Error {
-  constructor(statusCode, code, message) {
+  constructor(statusCode, code, message, details) {
     super(message);
     this.statusCode = statusCode;
     this.code = code;
+    this.details = details;
   }
 };
 function admitPassTransaction(db, params) {
@@ -1237,6 +1219,1282 @@ function reverseAdmissionTransaction(db, params) {
   });
 }
 
+// src/server/services/publicInviteService.ts
+import crypto2 from "node:crypto";
+var OTP_TTL_MS = 5 * 6e4;
+var OTP_MAX_ATTEMPTS = 5;
+var GUEST_SESSION_TTL_MS = 30 * 24 * 60 * 6e4;
+function newInviteToken() {
+  return crypto2.randomBytes(9).toString("base64url");
+}
+function getEventByInviteToken(db, token) {
+  if (!token || token.length > 64) return void 0;
+  return db.prepare("SELECT * FROM events WHERE invite_token = ?").get(token);
+}
+function getEventInviteRow(db, eventId) {
+  return db.prepare("SELECT * FROM events WHERE id = ?").get(eventId);
+}
+function countAllocated(db, ev) {
+  if (!ev.invite_category_id) return 0;
+  const row = db.prepare(`SELECT COUNT(*) as cnt FROM passes WHERE category_id = ? AND status = 'active'`).get(ev.invite_category_id);
+  return Number(row.cnt);
+}
+function getInviteStats(db, ev) {
+  const regRow = db.prepare(`
+      SELECT COUNT(*) as registrations,
+             COUNT(CASE WHEN status = 'blocked' THEN 1 END) as blocked,
+             COUNT(CASE WHEN phone_verified_at IS NOT NULL THEN 1 END) as verified
+      FROM invitation_registrations WHERE event_id = ?
+    `).get(ev.id);
+  const passRow = db.prepare(`
+      SELECT
+        COUNT(CASE WHEN status = 'active' THEN 1 END) as issued,
+        COUNT(CASE WHEN status = 'active' AND used_admissions >= allowed_admissions THEN 1 END) as used,
+        COUNT(CASE WHEN status = 'active' AND used_admissions < allowed_admissions THEN 1 END) as active,
+        COUNT(CASE WHEN status = 'revoked' THEN 1 END) as revoked
+      FROM passes WHERE event_id = ? AND registration_id IS NOT NULL
+    `).get(ev.id);
+  const allocated = countAllocated(db, ev);
+  const total = Number(ev.invite_total_limit || 0);
+  return {
+    totalLimit: total,
+    registrations: Number(regRow.registrations || 0),
+    verifiedRegistrations: Number(regRow.verified || 0),
+    blockedRegistrations: Number(regRow.blocked || 0),
+    issued: Number(passRow.issued || 0),
+    active: Number(passRow.active || 0),
+    used: Number(passRow.used || 0),
+    revoked: Number(passRow.revoked || 0),
+    allocated,
+    available: Math.max(0, total - allocated),
+    allocatedPercent: total > 0 ? Math.round(allocated / total * 1e3) / 10 : 0
+  };
+}
+function computeAvailability(db, ev, now = /* @__PURE__ */ new Date()) {
+  if (ev.invite_enabled !== 1 || !ev.invite_token) return "disabled";
+  if (ev.invite_status === "closed") return "closed";
+  if (ev.invite_status === "paused") return "paused";
+  if (ev.invite_reg_start && new Date(ev.invite_reg_start) > now) return "not_started";
+  if (ev.invite_reg_deadline && new Date(ev.invite_reg_deadline) < now) return "ended";
+  if (countAllocated(db, ev) >= Number(ev.invite_total_limit || 0)) return "full";
+  return "open";
+}
+function ensureInviteCategory(db, ev, templateId, totalLimit) {
+  if (ev.invite_category_id) {
+    const exists = db.prepare("SELECT id FROM ticket_categories WHERE id = ?").get(ev.invite_category_id);
+    if (exists) {
+      db.prepare("UPDATE ticket_categories SET total_quantity = ?, template_id = COALESCE(?, template_id), is_active = 1 WHERE id = ?").run(totalLimit, templateId, ev.invite_category_id);
+      return ev.invite_category_id;
+    }
+  }
+  const base = db.prepare(`
+      SELECT allowed_gate_ids_json, allowed_zone_ids_json FROM ticket_categories
+      WHERE event_id = ? AND LOWER(name) NOT LIKE '%vip%' AND LOWER(name) NOT LIKE '%backstage%'
+      ORDER BY CASE WHEN LOWER(name) LIKE '%invitation%' THEN 0 ELSE 1 END, created_at
+      LIMIT 1
+    `).get(ev.id);
+  const catId = generateId("cat");
+  db.prepare(`
+    INSERT INTO ticket_categories (
+      id, event_id, name, color, description, total_quantity, issued_quantity,
+      price_gel, max_admissions_per_pass, allow_reentry, allowed_gate_ids_json,
+      allowed_zone_ids_json, template_id, is_active
+    ) VALUES (?, ?, 'Public Invitation', '#7C3AED', '\u10E1\u10D0\u10EF\u10D0\u10E0\u10DD \u10DA\u10D8\u10DC\u10D9\u10D8\u10D7 \u10E0\u10D4\u10D2\u10D8\u10E1\u10E2\u10E0\u10D8\u10E0\u10D4\u10D1\u10E3\u10DA\u10D8 \u10DB\u10DD\u10E1\u10D0\u10EC\u10D5\u10D4\u10D5\u10D4\u10D1\u10D8', ?, 0, 0, 1, 0, ?, ?, ?, 1)
+  `).run(
+    catId,
+    ev.id,
+    totalLimit,
+    base?.allowed_gate_ids_json || "[]",
+    base?.allowed_zone_ids_json || "[]",
+    templateId
+  );
+  return catId;
+}
+function issueInvitationPasses(db, ev, reg, quantity, source, actorUserId) {
+  if (!ev.invite_category_id) throw new CheckinError(409, "NOT_CONFIGURED", "Invitation registration is not configured");
+  const insertPass = db.prepare(`
+    INSERT INTO passes (
+      id, event_id, category_id, guest_id, guest_list_id, ticket_number,
+      pass_type, status, allowed_admissions, used_admissions, allow_reentry,
+      template_id, issued_by, notes, registration_id, issue_source
+    ) VALUES (?, ?, ?, ?, NULL, ?, 'named_invitation', 'active', 1, 0, 0, ?, ?, '', ?, ?)
+  `);
+  const insertQr = db.prepare(`
+    INSERT INTO qr_credentials (id, pass_id, event_id, token_hash, token_ciphertext, token_prefix, is_active)
+    VALUES (?, ?, ?, ?, ?, ?, 1)
+  `);
+  const ids = [];
+  for (let i = 0; i < quantity; i++) {
+    const passId = generateId("pass");
+    const ticketNumber = `INV-${crypto2.randomBytes(4).toString("hex").toUpperCase()}`;
+    insertPass.run(passId, ev.id, ev.invite_category_id, reg.guest_id, ticketNumber, ev.invite_template_id, actorUserId, reg.id, source);
+    const qr = createQrCredentialPayload(ev.id, passId);
+    insertQr.run(generateId("qr"), passId, ev.id, qr.tokenHash, qr.tokenCiphertext, qr.tokenPrefix);
+    ids.push(passId);
+  }
+  syncCategoryIssued(db, ev.invite_category_id);
+  return ids;
+}
+function syncCategoryIssued(db, categoryId) {
+  db.prepare(`
+    UPDATE ticket_categories
+    SET issued_quantity = (SELECT COUNT(*) FROM passes WHERE category_id = ? AND status = 'active')
+    WHERE id = ?
+  `).run(categoryId, categoryId);
+}
+function createGuestRow(db, ev, firstName, lastName, phone) {
+  const guestId = generateId("gst");
+  const fullName = `${firstName} ${lastName}`.trim();
+  db.prepare(`
+    INSERT INTO guests (id, organization_id, event_id, first_name, last_name, full_name, normalized_search, phone, notes)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Public invitation')
+  `).run(guestId, ev.organization_id, ev.id, firstName, lastName, fullName, normalizeSearchText(`${fullName} ${phone}`), phone);
+  return guestId;
+}
+function ensureCapacity(db, ev, quantity) {
+  const allocated = countAllocated(db, ev);
+  const available = Math.max(0, Number(ev.invite_total_limit || 0) - allocated);
+  if (available <= 0) {
+    throw new CheckinError(409, "CAPACITY_FULL", "Registration is now closed. All available invitations have been claimed.", { available: 0 });
+  }
+  if (quantity > available) {
+    throw new CheckinError(409, "QUANTITY_UNAVAILABLE", `Only ${available} invitation(s) are still available.`, { available });
+  }
+}
+function claimInvitations(db, ev, input) {
+  return runInTransaction(db, () => {
+    const fresh = getEventInviteRow(db, ev.id);
+    const existing = db.prepare("SELECT * FROM invitation_registrations WHERE event_id = ? AND phone_normalized = ?").get(fresh.id, input.phone);
+    if (existing) {
+      const preassigned = existing.source === "admin" && !existing.phone_verified_at;
+      if (input.verified && !existing.phone_verified_at) {
+        db.prepare(`UPDATE invitation_registrations SET phone_verified_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`).run(String(existing.id));
+      }
+      return { registrationId: String(existing.id), alreadyRegistered: !preassigned, preassigned, created: 0 };
+    }
+    if (input.lookupOnly) {
+      throw new CheckinError(404, "NOT_REGISTERED", "No invitations are registered for this number.");
+    }
+    const availability = computeAvailability(db, fresh);
+    if (availability === "full") {
+      throw new CheckinError(409, "CAPACITY_FULL", "Registration is now closed. All available invitations have been claimed.", { available: 0 });
+    }
+    if (availability !== "open") {
+      throw new CheckinError(403, `REGISTRATION_${availability.toUpperCase()}`, "Registration is not open for new guests.");
+    }
+    const maxPer = Math.max(1, Number(fresh.invite_max_per_phone || 1));
+    if (!Number.isInteger(input.quantity) || input.quantity < 1 || input.quantity > maxPer) {
+      throw new CheckinError(400, "INVALID_QUANTITY", `Choose between 1 and ${maxPer} invitations.`);
+    }
+    ensureCapacity(db, fresh, input.quantity);
+    const guestId = createGuestRow(db, fresh, input.firstName, input.lastName, input.phone);
+    const regId = generateId("ireg");
+    db.prepare(`
+      INSERT INTO invitation_registrations (
+        id, event_id, guest_id, first_name, last_name, phone_normalized, phone_verified_at,
+        initial_requested_quantity, status, source
+      ) VALUES (?, ?, ?, ?, ?, ?, ${input.verified ? "datetime('now')" : "NULL"}, ?, 'active', 'public')
+    `).run(regId, fresh.id, guestId, input.firstName, input.lastName, input.phone, input.quantity);
+    issueInvitationPasses(db, fresh, { id: regId, guest_id: guestId }, input.quantity, "automatic", null);
+    writeAuditLog(db, {
+      organizationId: fresh.organization_id,
+      eventId: fresh.id,
+      action: "INVITE_REGISTERED",
+      targetType: "invitation_registration",
+      targetId: regId,
+      after: { quantity: input.quantity, verified: input.verified }
+    });
+    return { registrationId: regId, alreadyRegistered: false, preassigned: false, created: input.quantity };
+  });
+}
+function hashOtp(verificationId, code) {
+  return hashToken(`otp:${verificationId}:${code}`);
+}
+function createPhoneVerification(db, params) {
+  const id = generateId("pv");
+  const code = String(crypto2.randomInt(0, 1e6)).padStart(6, "0");
+  db.prepare(`
+    INSERT INTO phone_verifications (id, event_id, phone_normalized, code_hash, payload_json, max_attempts, expires_at, ip_address)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    params.eventId,
+    params.phone,
+    hashOtp(id, code),
+    JSON.stringify(params.payload),
+    OTP_MAX_ATTEMPTS,
+    new Date(Date.now() + OTP_TTL_MS).toISOString(),
+    params.ip
+  );
+  return { id, code };
+}
+function checkPhoneVerification(db, eventId, verificationId, code) {
+  return runInTransaction(db, () => {
+    const row = db.prepare("SELECT * FROM phone_verifications WHERE id = ? AND event_id = ?").get(verificationId, eventId);
+    if (!row) throw new CheckinError(404, "OTP_NOT_FOUND", "Verification request not found. Request a new code.");
+    if (row.verified_at) throw new CheckinError(409, "OTP_USED", "This code was already used. Request a new code.");
+    if (new Date(String(row.expires_at)) < /* @__PURE__ */ new Date()) throw new CheckinError(410, "OTP_EXPIRED", "The code has expired. Request a new code.");
+    if (Number(row.attempts) >= Number(row.max_attempts)) {
+      throw new CheckinError(429, "OTP_LOCKED", "Too many wrong attempts. Request a new code.");
+    }
+    const expected = Buffer.from(String(row.code_hash));
+    const actual = Buffer.from(hashOtp(verificationId, String(code).trim()));
+    const ok = expected.length === actual.length && crypto2.timingSafeEqual(expected, actual);
+    if (!ok) {
+      db.prepare("UPDATE phone_verifications SET attempts = attempts + 1 WHERE id = ?").run(verificationId);
+      const left = Number(row.max_attempts) - Number(row.attempts) - 1;
+      throw new CheckinError(400, "OTP_INVALID", `Incorrect code. ${Math.max(0, left)} attempt(s) left.`, { attemptsLeft: Math.max(0, left) });
+    }
+    db.prepare(`UPDATE phone_verifications SET verified_at = datetime('now') WHERE id = ?`).run(verificationId);
+    return {
+      phone: String(row.phone_normalized),
+      payload: JSON.parse(String(row.payload_json || "{}"))
+    };
+  });
+}
+function createGuestSession(db, eventId, registrationId) {
+  const raw = crypto2.randomBytes(32).toString("base64url");
+  db.prepare(`INSERT INTO invite_guest_sessions (id, event_id, registration_id, token_hash, expires_at) VALUES (?, ?, ?, ?, ?)`).run(generateId("igs"), eventId, registrationId, hashToken(`igs:${raw}`), new Date(Date.now() + GUEST_SESSION_TTL_MS).toISOString());
+  return raw;
+}
+function resolveGuestSession(db, eventId, raw) {
+  if (!raw) return null;
+  const row = db.prepare("SELECT registration_id, expires_at FROM invite_guest_sessions WHERE token_hash = ? AND event_id = ?").get(hashToken(`igs:${raw}`), eventId);
+  if (!row || new Date(row.expires_at) < /* @__PURE__ */ new Date()) return null;
+  return row.registration_id;
+}
+function passDisplayStatus(p, eventEnd) {
+  if (p.status === "revoked" || p.status === "voided") return "revoked";
+  if (Number(p.used_admissions) >= Number(p.allowed_admissions)) return "used";
+  if (p.status === "expired" || eventEnd && new Date(eventEnd) < /* @__PURE__ */ new Date()) return "expired";
+  return "active";
+}
+function listRegistrationPasses(db, ev, registrationId, withQr) {
+  const rows = db.prepare(`
+      SELECT p.id, p.ticket_number, p.status, p.allowed_admissions, p.used_admissions, p.issued_at,
+             p.revoked_at, p.revoked_reason, p.issue_source, p.template_id, u.full_name as revoked_by_name,
+             (SELECT MAX(created_at) FROM admission_transactions at WHERE at.pass_id = p.id AND at.action_type = 'admit' AND at.status = 'committed') as used_at,
+             (SELECT token_ciphertext FROM qr_credentials qc WHERE qc.pass_id = p.id AND qc.is_active = 1 ORDER BY created_at DESC LIMIT 1) as token_ciphertext
+      FROM passes p
+      LEFT JOIN users u ON u.id = p.revoked_by
+      WHERE p.registration_id = ? AND p.event_id = ?
+      ORDER BY p.issued_at, p.ticket_number
+    `).all(registrationId, ev.id);
+  return rows.map((r, index) => {
+    const status = passDisplayStatus(r, ev.end_at);
+    let qrToken = null;
+    if (withQr && status !== "revoked" && r.token_ciphertext) {
+      try {
+        qrToken = decryptQrToken(String(r.token_ciphertext));
+      } catch {
+        qrToken = null;
+      }
+    }
+    return {
+      id: String(r.id),
+      number: index + 1,
+      ticketNumber: String(r.ticket_number),
+      status,
+      source: String(r.issue_source || "automatic"),
+      issuedAt: String(r.issued_at),
+      usedAt: r.used_at ? String(r.used_at) : null,
+      revokedAt: r.revoked_at ? String(r.revoked_at) : null,
+      revokedReason: r.revoked_reason ? String(r.revoked_reason) : null,
+      revokedBy: r.revoked_by_name ? String(r.revoked_by_name) : null,
+      templateId: r.template_id ? String(r.template_id) : null,
+      qrToken
+    };
+  });
+}
+function loadRegistration(db, eventId, regId) {
+  const reg = db.prepare("SELECT * FROM invitation_registrations WHERE id = ? AND event_id = ?").get(regId, eventId);
+  if (!reg) throw new CheckinError(404, "REGISTRATION_NOT_FOUND", "Registration not found");
+  return reg;
+}
+function adminCreateRegistration(db, eventId, actor, input) {
+  return runInTransaction(db, () => {
+    const ev = getEventInviteRow(db, eventId);
+    if (!ev.invite_category_id) throw new CheckinError(409, "NOT_CONFIGURED", "Enable public invitations first");
+    const dup = db.prepare("SELECT id FROM invitation_registrations WHERE event_id = ? AND phone_normalized = ?").get(eventId, input.phone);
+    if (dup) throw new CheckinError(409, "PHONE_EXISTS", "This phone number is already registered for this event");
+    ensureCapacity(db, ev, input.quantity);
+    const guestId = createGuestRow(db, ev, input.firstName, input.lastName, input.phone);
+    const regId = generateId("ireg");
+    db.prepare(`
+      INSERT INTO invitation_registrations (id, event_id, guest_id, first_name, last_name, phone_normalized,
+        initial_requested_quantity, status, source, created_by)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'admin', ?)
+    `).run(regId, eventId, guestId, input.firstName, input.lastName, input.phone, input.quantity, actor.userId);
+    issueInvitationPasses(db, ev, { id: regId, guest_id: guestId }, input.quantity, "admin", actor.userId);
+    writeAuditLog(db, {
+      organizationId: actor.organizationId,
+      eventId,
+      actorUserId: actor.userId,
+      action: "INVITE_PREASSIGNED",
+      targetType: "invitation_registration",
+      targetId: regId,
+      after: { quantity: input.quantity }
+    });
+    return { registrationId: regId };
+  });
+}
+function adminAddInvitations(db, eventId, regId, actor, quantity) {
+  return runInTransaction(db, () => {
+    const ev = getEventInviteRow(db, eventId);
+    const reg = loadRegistration(db, eventId, regId);
+    ensureCapacity(db, ev, quantity);
+    const before = activeCount(db, regId);
+    issueInvitationPasses(db, ev, { id: regId, guest_id: reg.guest_id }, quantity, "admin", actor.userId);
+    db.prepare(`UPDATE invitation_registrations SET updated_at = datetime('now') WHERE id = ?`).run(regId);
+    writeAuditLog(db, {
+      organizationId: actor.organizationId,
+      eventId,
+      actorUserId: actor.userId,
+      action: "INVITES_ADDED",
+      targetType: "invitation_registration",
+      targetId: regId,
+      before: { active: before },
+      after: { active: before + quantity, added: quantity }
+    });
+    return { added: quantity };
+  });
+}
+function activeCount(db, regId) {
+  return Number(db.prepare(`SELECT COUNT(*) as c FROM passes WHERE registration_id = ? AND status = 'active'`).get(regId).c);
+}
+function revokePassRow(db, passId, actorUserId, reason) {
+  db.prepare(`UPDATE passes SET status = 'revoked', revoked_at = datetime('now'), revoked_reason = ?, revoked_by = ? WHERE id = ?`).run(reason, actorUserId, passId);
+  db.prepare("UPDATE qr_credentials SET is_active = 0 WHERE pass_id = ?").run(passId);
+}
+function adminRevokeInvitation(db, eventId, passId, actor, reason) {
+  return runInTransaction(db, () => {
+    const pass = db.prepare("SELECT * FROM passes WHERE id = ? AND event_id = ?").get(passId, eventId);
+    if (!pass) throw new CheckinError(404, "PASS_NOT_FOUND", "Invitation not found");
+    if (pass.status === "revoked") return { ok: true };
+    revokePassRow(db, passId, actor.userId, reason || "Cancelled by the organizer");
+    syncCategoryIssued(db, String(pass.category_id));
+    writeAuditLog(db, {
+      organizationId: actor.organizationId,
+      eventId,
+      actorUserId: actor.userId,
+      action: "INVITE_REVOKED",
+      targetType: "pass",
+      targetId: passId,
+      before: { status: pass.status, registrationId: pass.registration_id },
+      after: { status: "revoked", reason }
+    });
+    return { ok: true };
+  });
+}
+function adminReactivateInvitation(db, eventId, passId, actor) {
+  return runInTransaction(db, () => {
+    const ev = getEventInviteRow(db, eventId);
+    const pass = db.prepare("SELECT * FROM passes WHERE id = ? AND event_id = ?").get(passId, eventId);
+    if (!pass) throw new CheckinError(404, "PASS_NOT_FOUND", "Invitation not found");
+    if (pass.status !== "revoked") return { ok: true };
+    if (Number(pass.used_admissions) > 0) throw new CheckinError(409, "PASS_USED", "A used invitation cannot be re-activated");
+    if (String(pass.category_id) === ev.invite_category_id) ensureCapacity(db, ev, 1);
+    db.prepare(`UPDATE passes SET status = 'active', revoked_at = NULL, revoked_reason = NULL, revoked_by = NULL WHERE id = ?`).run(passId);
+    const latest = db.prepare("SELECT id FROM qr_credentials WHERE pass_id = ? ORDER BY created_at DESC LIMIT 1").get(passId);
+    if (latest) db.prepare("UPDATE qr_credentials SET is_active = 1 WHERE id = ?").run(latest.id);
+    syncCategoryIssued(db, String(pass.category_id));
+    writeAuditLog(db, {
+      organizationId: actor.organizationId,
+      eventId,
+      actorUserId: actor.userId,
+      action: "INVITE_REACTIVATED",
+      targetType: "pass",
+      targetId: passId,
+      before: { status: "revoked" },
+      after: { status: "active", registrationId: pass.registration_id }
+    });
+    return { ok: true };
+  });
+}
+function adminRevokeAll(db, eventId, regId, actor, reason) {
+  return runInTransaction(db, () => {
+    loadRegistration(db, eventId, regId);
+    const passes = db.prepare(`SELECT id, category_id FROM passes WHERE registration_id = ? AND status = 'active'`).all(regId);
+    for (const p of passes) revokePassRow(db, p.id, actor.userId, reason || "Cancelled by the organizer");
+    for (const cat of new Set(passes.map((p) => p.category_id))) syncCategoryIssued(db, cat);
+    writeAuditLog(db, {
+      organizationId: actor.organizationId,
+      eventId,
+      actorUserId: actor.userId,
+      action: "INVITES_REVOKED_ALL",
+      targetType: "invitation_registration",
+      targetId: regId,
+      before: { active: passes.length },
+      after: { active: 0, reason }
+    });
+    return { revoked: passes.length };
+  });
+}
+function adminSetQuantity(db, eventId, regId, actor, target) {
+  const current = activeCount(db, regId);
+  if (target > current) return adminAddInvitations(db, eventId, regId, actor, target - current);
+  if (target === current) return { ok: true };
+  return runInTransaction(db, () => {
+    loadRegistration(db, eventId, regId);
+    const unused = db.prepare(`SELECT id, category_id FROM passes WHERE registration_id = ? AND status = 'active' AND used_admissions = 0 ORDER BY issued_at DESC, ticket_number DESC`).all(regId);
+    const toRevoke = current - target;
+    if (unused.length < toRevoke) {
+      throw new CheckinError(409, "TOO_MANY_USED", `Only ${unused.length} unused invitation(s) can be cancelled`);
+    }
+    const chosen = unused.slice(0, toRevoke);
+    for (const p of chosen) revokePassRow(db, p.id, actor.userId, "Quantity reduced by the organizer");
+    for (const cat of new Set(chosen.map((p) => p.category_id))) syncCategoryIssued(db, cat);
+    writeAuditLog(db, {
+      organizationId: actor.organizationId,
+      eventId,
+      actorUserId: actor.userId,
+      action: "INVITES_QUANTITY_REDUCED",
+      targetType: "invitation_registration",
+      targetId: regId,
+      before: { active: current },
+      after: { active: target }
+    });
+    return { ok: true };
+  });
+}
+function adminSetBlocked(db, eventId, regId, actor, blocked) {
+  return runInTransaction(db, () => {
+    const reg = loadRegistration(db, eventId, regId);
+    const status = blocked ? "blocked" : "active";
+    db.prepare(`UPDATE invitation_registrations SET status = ?, updated_at = datetime('now') WHERE id = ?`).run(status, regId);
+    writeAuditLog(db, {
+      organizationId: actor.organizationId,
+      eventId,
+      actorUserId: actor.userId,
+      action: blocked ? "INVITE_GUEST_BLOCKED" : "INVITE_GUEST_UNBLOCKED",
+      targetType: "invitation_registration",
+      targetId: regId,
+      before: { status: reg.status },
+      after: { status }
+    });
+    return { ok: true };
+  });
+}
+function adminEditRegistration(db, eventId, regId, actor, input) {
+  return runInTransaction(db, () => {
+    const reg = loadRegistration(db, eventId, regId);
+    if (input.phone !== reg.phone_normalized) {
+      const dup = db.prepare("SELECT id FROM invitation_registrations WHERE event_id = ? AND phone_normalized = ? AND id != ?").get(eventId, input.phone, regId);
+      if (dup) throw new CheckinError(409, "PHONE_EXISTS", "This phone number is already registered for this event");
+    }
+    const phoneChanged = input.phone !== reg.phone_normalized;
+    db.prepare(`
+      UPDATE invitation_registrations
+      SET first_name = ?, last_name = ?, phone_normalized = ?,
+          phone_verified_at = ${phoneChanged ? "NULL" : "phone_verified_at"}, updated_at = datetime('now')
+      WHERE id = ?
+    `).run(input.firstName, input.lastName, input.phone, regId);
+    if (phoneChanged) db.prepare("DELETE FROM invite_guest_sessions WHERE registration_id = ?").run(regId);
+    if (reg.guest_id) {
+      const fullName = `${input.firstName} ${input.lastName}`.trim();
+      db.prepare(`UPDATE guests SET first_name = ?, last_name = ?, full_name = ?, phone = ?, normalized_search = ?, updated_at = datetime('now') WHERE id = ?`).run(input.firstName, input.lastName, fullName, input.phone, normalizeSearchText(`${fullName} ${input.phone}`), reg.guest_id);
+    }
+    writeAuditLog(db, {
+      organizationId: actor.organizationId,
+      eventId,
+      actorUserId: actor.userId,
+      action: "INVITE_GUEST_EDITED",
+      targetType: "invitation_registration",
+      targetId: regId,
+      before: { firstName: reg.first_name, lastName: reg.last_name, phoneChanged: false },
+      after: { firstName: input.firstName, lastName: input.lastName, phoneChanged }
+    });
+    return { ok: true };
+  });
+}
+function getRegistrationHistory(db, eventId, regId) {
+  return db.prepare(`
+      SELECT a.id, a.action, a.before_json, a.after_json, a.created_at, u.full_name as actor_name
+      FROM audit_logs a
+      LEFT JOIN users u ON u.id = a.actor_user_id
+      WHERE a.event_id = ? AND (
+        a.target_id = ? OR a.target_id IN (SELECT id FROM passes WHERE registration_id = ?)
+      )
+      ORDER BY a.created_at DESC
+      LIMIT 200
+    `).all(eventId, regId, regId);
+}
+
+// src/server/inviteRoutes.ts
+var hits = /* @__PURE__ */ new Map();
+function allow(key, max, windowMs) {
+  const now = Date.now();
+  const list = (hits.get(key) || []).filter((t) => now - t < windowMs);
+  if (list.length >= max) {
+    hits.set(key, list);
+    return false;
+  }
+  list.push(now);
+  hits.set(key, list);
+  return true;
+}
+function clientIp(req) {
+  return String(req.ip || req.socket.remoteAddress || "unknown");
+}
+function sendError(res, err) {
+  if (err instanceof CheckinError) {
+    return res.status(err.statusCode).json({ error: err.message, code: err.code, ...err.details || {} });
+  }
+  throw err;
+}
+var nameField = z.string().trim().min(1).max(80);
+function publicEventView(db, ev) {
+  const stats = getInviteStats(db, ev);
+  return {
+    name: ev.name,
+    description: ev.description,
+    coverImageUrl: ev.cover_image_url,
+    venueName: ev.venue_name,
+    location: ev.location,
+    startAt: ev.start_at,
+    endAt: ev.end_at,
+    availability: computeAvailability(db, ev),
+    maxPerPhone: Number(ev.invite_max_per_phone || 1),
+    available: stats.available,
+    smsRequired: ev.invite_sms_required === 1,
+    registrationDeadline: ev.invite_reg_deadline,
+    registrationStart: ev.invite_reg_start
+  };
+}
+function loadTemplate(db, templateId) {
+  if (!templateId) return null;
+  const tpl = db.prepare("SELECT * FROM invitation_templates WHERE id = ?").get(templateId);
+  if (!tpl) return null;
+  return {
+    ...tpl,
+    elements: db.prepare("SELECT * FROM template_elements WHERE template_id = ? ORDER BY z_index ASC").all(templateId)
+  };
+}
+async function guestPassesPayload(db, ev, registrationId) {
+  const reg = db.prepare("SELECT * FROM invitation_registrations WHERE id = ?").get(registrationId);
+  const passes = listRegistrationPasses(db, ev, registrationId, true);
+  const withQr = await Promise.all(
+    passes.map(async (p) => ({
+      id: p.id,
+      number: p.number,
+      ticketNumber: p.ticketNumber,
+      status: p.status,
+      usedAt: p.usedAt,
+      revokedAt: p.revokedAt,
+      templateId: p.templateId,
+      qrDataUrl: p.qrToken ? await QRCode.toDataURL(p.qrToken, { errorCorrectionLevel: "H", margin: 2, width: 512 }) : null
+    }))
+  );
+  const templateIds = Array.from(new Set([ev.invite_template_id, ...withQr.map((p) => p.templateId)].filter(Boolean)));
+  return {
+    guest: {
+      firstName: String(reg.first_name),
+      lastName: String(reg.last_name),
+      phoneMasked: maskPhone(String(reg.phone_normalized)),
+      blocked: reg.status === "blocked"
+    },
+    passes: withQr,
+    templates: templateIds.map((id) => loadTemplate(db, id)).filter(Boolean),
+    defaultTemplateId: ev.invite_template_id
+  };
+}
+function guestBearer(req) {
+  const h = req.headers.authorization || "";
+  return h.startsWith("Bearer ") ? h.slice(7).trim() : "";
+}
+function registerPublicInviteRoutes(router, db) {
+  router.get("/public/invite/:token", (req, res) => {
+    if (!allow(`inv-view:${clientIp(req)}`, 120, 6e4)) return res.status(429).json({ error: "Too many requests", code: "RATE_LIMITED" });
+    const ev = getEventByInviteToken(db, req.params.token);
+    if (!ev || ev.invite_enabled !== 1) return res.status(404).json({ error: "Invitation link not found", code: "LINK_NOT_FOUND" });
+    res.json({ event: publicEventView(db, ev) });
+  });
+  router.post("/public/invite/:token/start", async (req, res) => {
+    const ip = clientIp(req);
+    const ev = getEventByInviteToken(db, req.params.token);
+    if (!ev || ev.invite_enabled !== 1) return res.status(404).json({ error: "Invitation link not found", code: "LINK_NOT_FOUND" });
+    const lookup = req.body?.lookup === true;
+    const schema = z.object({
+      firstName: lookup ? z.string().trim().max(80).optional().default("") : nameField,
+      lastName: lookup ? z.string().trim().max(80).optional().default("") : nameField,
+      phone: z.string().trim().min(5).max(30),
+      quantity: lookup ? z.number().int().min(1).max(100).optional().default(1) : z.number().int().min(1).max(100),
+      website: z.string().max(0).optional(),
+      // honeypot: real users never fill it
+      lookup: z.boolean().optional()
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Please fill in all fields correctly", code: "VALIDATION" });
+    const phone = normalizePhone(parsed.data.phone);
+    if (!phone) return res.status(400).json({ error: "Invalid phone number", code: "INVALID_PHONE" });
+    const maxPer = Math.max(1, Number(ev.invite_max_per_phone || 1));
+    if (parsed.data.quantity > maxPer) {
+      return res.status(400).json({ error: `Choose between 1 and ${maxPer} invitations.`, code: "INVALID_QUANTITY" });
+    }
+    if (!allow(`inv-start-ip:${ip}`, 10, 10 * 6e4) || !allow(`inv-start-phone:${ev.id}:${phone}`, 3, 10 * 6e4) || !allow(`inv-start-event:${ev.id}`, 600, 6e4)) {
+      return res.status(429).json({ error: "Too many attempts. Please try again in a few minutes.", code: "RATE_LIMITED" });
+    }
+    const payload = { firstName: parsed.data.firstName, lastName: parsed.data.lastName, quantity: parsed.data.quantity, lookupOnly: lookup };
+    if (ev.invite_sms_required !== 1) {
+      if (lookup) {
+        return res.status(409).json({
+          error: "Open the link on the device you registered with, or contact the organizer.",
+          code: "ALREADY_REGISTERED_UNVERIFIED"
+        });
+      }
+      const exists = db.prepare("SELECT id FROM invitation_registrations WHERE event_id = ? AND phone_normalized = ?").get(ev.id, phone);
+      if (exists) {
+        return res.status(409).json({
+          error: "This number is already registered. Open the link on the device you registered with, or contact the organizer.",
+          code: "ALREADY_REGISTERED_UNVERIFIED"
+        });
+      }
+      try {
+        const result = claimInvitations(db, ev, { ...payload, phone, verified: false });
+        const sessionToken = createGuestSession(db, ev.id, result.registrationId);
+        return res.status(201).json({ step: "done", sessionToken, result });
+      } catch (err) {
+        return sendError(res, err);
+      }
+    }
+    const { id, code } = createPhoneVerification(db, { eventId: ev.id, phone, payload, ip });
+    try {
+      const sms = await sendOtpSms(phone, code, ev.name);
+      res.json({
+        step: "verify",
+        verificationId: id,
+        phoneMasked: maskPhone(phone),
+        expiresInSeconds: 300,
+        testMode: !sms.delivered,
+        ...sms.devCode ? { devCode: sms.devCode } : {}
+      });
+    } catch (err) {
+      console.error("OTP SMS failed:", err instanceof Error ? err.message : err);
+      res.status(502).json({ error: "Could not send the SMS code. Please try again.", code: "SMS_FAILED" });
+    }
+  });
+  router.post("/public/invite/:token/verify", (req, res) => {
+    const ev = getEventByInviteToken(db, req.params.token);
+    if (!ev || ev.invite_enabled !== 1) return res.status(404).json({ error: "Invitation link not found", code: "LINK_NOT_FOUND" });
+    const schema = z.object({ verificationId: z.string().min(4).max(80), code: z.string().trim().regex(/^\d{6}$/) });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "Enter the 6-digit code", code: "VALIDATION" });
+    if (!allow(`inv-verify-ip:${clientIp(req)}`, 30, 10 * 6e4)) {
+      return res.status(429).json({ error: "Too many attempts. Please try again later.", code: "RATE_LIMITED" });
+    }
+    try {
+      const verified = checkPhoneVerification(db, ev.id, parsed.data.verificationId, parsed.data.code);
+      const result = claimInvitations(db, ev, {
+        firstName: verified.payload.firstName,
+        lastName: verified.payload.lastName,
+        quantity: verified.payload.quantity,
+        phone: verified.phone,
+        verified: true,
+        lookupOnly: Boolean(verified.payload.lookupOnly)
+      });
+      const sessionToken = createGuestSession(db, ev.id, result.registrationId);
+      res.json({ step: "done", sessionToken, result });
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+  router.get("/public/invite/:token/passes", async (req, res) => {
+    const ev = getEventByInviteToken(db, req.params.token);
+    if (!ev || ev.invite_enabled !== 1) return res.status(404).json({ error: "Invitation link not found", code: "LINK_NOT_FOUND" });
+    const regId = resolveGuestSession(db, ev.id, guestBearer(req));
+    if (!regId) return res.status(401).json({ error: "Please verify your phone number again", code: "SESSION_EXPIRED" });
+    res.json(await guestPassesPayload(db, ev, regId));
+  });
+}
+function registerAdminInviteRoutes(router, db, requireAuth, onChange) {
+  const canView = createRequireEventPermission(db, "pass:view");
+  const canIssue = createRequireEventPermission(db, "pass:issue");
+  const canRevoke = createRequireEventPermission(db, "pass:revoke");
+  const canEdit = createRequireEventPermission(db, "event:edit");
+  const actorOf = (req) => ({ organizationId: req.auth.organizationId, userId: req.auth.id });
+  const overview = (eventId) => {
+    const ev = getEventInviteRow(db, eventId);
+    return {
+      settings: {
+        enabled: ev.invite_enabled === 1,
+        token: ev.invite_token,
+        templateId: ev.invite_template_id,
+        categoryId: ev.invite_category_id,
+        totalLimit: Number(ev.invite_total_limit || 0),
+        maxPerPhone: Number(ev.invite_max_per_phone || 1),
+        registrationStart: ev.invite_reg_start,
+        registrationDeadline: ev.invite_reg_deadline,
+        status: ev.invite_status,
+        smsRequired: ev.invite_sms_required === 1
+      },
+      availability: computeAvailability(db, ev),
+      stats: getInviteStats(db, ev)
+    };
+  };
+  router.get("/events/:eventId/invites", requireAuth, canView, (req, res) => {
+    res.json(overview(req.params.eventId));
+  });
+  router.put("/events/:eventId/invites/settings", requireAuth, canEdit, (req, res) => {
+    const schema = z.object({
+      enabled: z.boolean(),
+      templateId: z.string().nullable().optional(),
+      totalLimit: z.number().int().min(0).max(1e6),
+      maxPerPhone: z.number().int().min(1).max(100),
+      registrationStart: z.string().max(40).nullable().optional(),
+      registrationDeadline: z.string().max(40).nullable().optional(),
+      smsRequired: z.boolean()
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DE\u10D0\u10E0\u10D0\u10DB\u10D4\u10E2\u10E0\u10D4\u10D1\u10D8", code: "VALIDATION" });
+    const d = parsed.data;
+    const { eventId } = req.params;
+    if (d.registrationStart && d.registrationDeadline && new Date(d.registrationStart) > new Date(d.registrationDeadline)) {
+      return res.status(400).json({ error: "\u10E0\u10D4\u10D2\u10D8\u10E1\u10E2\u10E0\u10D0\u10EA\u10D8\u10D8\u10E1 \u10D3\u10D0\u10E1\u10E0\u10E3\u10DA\u10D4\u10D1\u10D0 \u10D3\u10D0\u10EC\u10E7\u10D4\u10D1\u10D0\u10DB\u10D3\u10D4 \u10D5\u10D4\u10E0 \u10D8\u10E5\u10DC\u10D4\u10D1\u10D0", code: "VALIDATION" });
+    }
+    if (d.templateId) {
+      const tpl = db.prepare("SELECT id FROM invitation_templates WHERE id = ? AND organization_id = ? AND (event_id = ? OR event_id IS NULL)").get(d.templateId, req.auth.organizationId, eventId);
+      if (!tpl) return res.status(400).json({ error: "\u10D3\u10D8\u10D6\u10D0\u10D8\u10DC\u10D8 \u10D5\u10D4\u10E0 \u10DB\u10DD\u10D8\u10EB\u10D4\u10D1\u10DC\u10D0", code: "TEMPLATE_NOT_FOUND" });
+    }
+    runInTransaction(db, () => {
+      const ev = getEventInviteRow(db, eventId);
+      const before = overview(eventId).settings;
+      const categoryId = ensureInviteCategory(db, ev, d.templateId ?? null, d.totalLimit);
+      db.prepare(`
+        UPDATE events SET
+          invite_enabled = ?, invite_token = COALESCE(invite_token, ?), invite_template_id = ?, invite_category_id = ?,
+          invite_total_limit = ?, invite_max_per_phone = ?, invite_reg_start = ?, invite_reg_deadline = ?,
+          invite_sms_required = ?, updated_at = datetime('now')
+        WHERE id = ?
+      `).run(
+        d.enabled ? 1 : 0,
+        newInviteToken(),
+        d.templateId ?? null,
+        categoryId,
+        d.totalLimit,
+        d.maxPerPhone,
+        d.registrationStart || null,
+        d.registrationDeadline || null,
+        d.smsRequired ? 1 : 0,
+        eventId
+      );
+      writeAuditLog(db, {
+        organizationId: req.auth.organizationId,
+        eventId,
+        actorUserId: req.auth.id,
+        action: "INVITE_SETTINGS_UPDATED",
+        targetType: "event",
+        targetId: eventId,
+        before,
+        after: d
+      });
+    });
+    onChange(eventId);
+    res.json(overview(eventId));
+  });
+  router.post("/events/:eventId/invites/status", requireAuth, canEdit, (req, res) => {
+    const parsed = z.object({ status: z.enum(["active", "paused", "closed"]) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10E1\u10E2\u10D0\u10E2\u10E3\u10E1\u10D8" });
+    const { eventId } = req.params;
+    const ev = getEventInviteRow(db, eventId);
+    db.prepare(`UPDATE events SET invite_status = ?, updated_at = datetime('now') WHERE id = ?`).run(parsed.data.status, eventId);
+    writeAuditLog(db, {
+      organizationId: req.auth.organizationId,
+      eventId,
+      actorUserId: req.auth.id,
+      action: "INVITE_LINK_STATUS",
+      targetType: "event",
+      targetId: eventId,
+      before: { status: ev.invite_status },
+      after: { status: parsed.data.status }
+    });
+    res.json(overview(eventId));
+  });
+  router.post("/events/:eventId/invites/regenerate-link", requireAuth, canEdit, (req, res) => {
+    const { eventId } = req.params;
+    db.prepare(`UPDATE events SET invite_token = ?, updated_at = datetime('now') WHERE id = ?`).run(newInviteToken(), eventId);
+    writeAuditLog(db, {
+      organizationId: req.auth.organizationId,
+      eventId,
+      actorUserId: req.auth.id,
+      action: "INVITE_LINK_REGENERATED",
+      targetType: "event",
+      targetId: eventId
+    });
+    res.json(overview(eventId));
+  });
+  router.get("/events/:eventId/invites/registrations", requireAuth, canView, (req, res) => {
+    const { eventId } = req.params;
+    const q = String(req.query.q || "").trim().toLowerCase();
+    const status = String(req.query.status || "all");
+    const from = String(req.query.from || "");
+    const to = String(req.query.to || "");
+    const rows = db.prepare(`
+        SELECT r.*,
+          COUNT(p.id) as total_count,
+          COUNT(CASE WHEN p.status = 'active' THEN 1 END) as valid_count,
+          COUNT(CASE WHEN p.status = 'active' AND p.used_admissions >= p.allowed_admissions THEN 1 END) as used_count,
+          COUNT(CASE WHEN p.status = 'active' AND p.used_admissions < p.allowed_admissions THEN 1 END) as active_count,
+          COUNT(CASE WHEN p.status = 'revoked' THEN 1 END) as revoked_count
+        FROM invitation_registrations r
+        LEFT JOIN passes p ON p.registration_id = r.id
+        WHERE r.event_id = ?
+        GROUP BY r.id
+        ORDER BY r.created_at DESC
+      `).all(eventId);
+    const digits = q.replace(/\D/g, "");
+    const filtered = rows.filter((r) => {
+      if (q) {
+        const name = `${r.first_name} ${r.last_name}`.toLowerCase();
+        const phoneHit = digits.length >= 3 && String(r.phone_normalized).includes(digits);
+        if (!name.includes(q) && !phoneHit) return false;
+      }
+      if (from && String(r.created_at).slice(0, 10) < from) return false;
+      if (to && String(r.created_at).slice(0, 10) > to) return false;
+      if (status === "active" && Number(r.active_count) === 0) return false;
+      if (status === "used" && Number(r.used_count) === 0) return false;
+      if (status === "revoked" && Number(r.revoked_count) === 0) return false;
+      if (status === "blocked" && r.status !== "blocked") return false;
+      return true;
+    });
+    res.json({
+      registrations: filtered.map((r) => ({
+        id: r.id,
+        firstName: r.first_name,
+        lastName: r.last_name,
+        phone: r.phone_normalized,
+        phoneMasked: maskPhone(r.phone_normalized),
+        verified: Boolean(r.phone_verified_at),
+        status: r.status,
+        source: r.source,
+        requested: Number(r.initial_requested_quantity),
+        total: Number(r.valid_count),
+        used: Number(r.used_count),
+        active: Number(r.active_count),
+        revoked: Number(r.revoked_count),
+        createdAt: r.created_at
+      }))
+    });
+  });
+  router.get("/events/:eventId/invites/registrations/:regId", requireAuth, canView, (req, res) => {
+    const { eventId, regId } = req.params;
+    const ev = getEventInviteRow(db, eventId);
+    const reg = db.prepare("SELECT * FROM invitation_registrations WHERE id = ? AND event_id = ?").get(regId, eventId);
+    if (!reg) return res.status(404).json({ error: "\u10E9\u10D0\u10DC\u10D0\u10EC\u10D4\u10E0\u10D8 \u10D5\u10D4\u10E0 \u10DB\u10DD\u10D8\u10EB\u10D4\u10D1\u10DC\u10D0" });
+    res.json({
+      registration: {
+        id: reg.id,
+        firstName: reg.first_name,
+        lastName: reg.last_name,
+        phone: reg.phone_normalized,
+        verifiedAt: reg.phone_verified_at,
+        status: reg.status,
+        source: reg.source,
+        requested: reg.initial_requested_quantity,
+        createdAt: reg.created_at
+      },
+      passes: listRegistrationPasses(db, ev, regId, false),
+      history: getRegistrationHistory(db, eventId, regId)
+    });
+  });
+  const phoneBody = z.object({
+    firstName: nameField,
+    lastName: nameField,
+    phone: z.string().trim().min(5).max(30)
+  });
+  router.post("/events/:eventId/invites/registrations", requireAuth, canIssue, (req, res) => {
+    const parsed = phoneBody.extend({ quantity: z.number().int().min(1).max(500) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "\u10E8\u10D4\u10D0\u10D5\u10E1\u10D4\u10D7 \u10E1\u10D0\u10EE\u10D4\u10DA\u10D8, \u10D2\u10D5\u10D0\u10E0\u10D8, \u10E2\u10D4\u10DA\u10D4\u10E4\u10DD\u10DC\u10D8 \u10D3\u10D0 \u10E0\u10D0\u10DD\u10D3\u10D4\u10DC\u10DD\u10D1\u10D0", code: "VALIDATION" });
+    const phone = normalizePhone(parsed.data.phone);
+    if (!phone) return res.status(400).json({ error: "\u10E2\u10D4\u10DA\u10D4\u10E4\u10DD\u10DC\u10D8\u10E1 \u10DC\u10DD\u10DB\u10D4\u10E0\u10D8 \u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8\u10D0", code: "INVALID_PHONE" });
+    try {
+      const result = adminCreateRegistration(db, req.params.eventId, actorOf(req), { ...parsed.data, phone });
+      onChange(req.params.eventId);
+      res.status(201).json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+  router.patch("/events/:eventId/invites/registrations/:regId", requireAuth, canIssue, (req, res) => {
+    const parsed = phoneBody.safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "\u10E8\u10D4\u10D0\u10D5\u10E1\u10D4\u10D7 \u10E7\u10D5\u10D4\u10DA\u10D0 \u10D5\u10D4\u10DA\u10D8", code: "VALIDATION" });
+    const phone = normalizePhone(parsed.data.phone);
+    if (!phone) return res.status(400).json({ error: "\u10E2\u10D4\u10DA\u10D4\u10E4\u10DD\u10DC\u10D8\u10E1 \u10DC\u10DD\u10DB\u10D4\u10E0\u10D8 \u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8\u10D0", code: "INVALID_PHONE" });
+    try {
+      res.json(adminEditRegistration(db, req.params.eventId, req.params.regId, actorOf(req), { ...parsed.data, phone }));
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+  router.post("/events/:eventId/invites/registrations/:regId/add", requireAuth, canIssue, (req, res) => {
+    const parsed = z.object({ quantity: z.number().int().min(1).max(500) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "\u10DB\u10D8\u10E3\u10D7\u10D8\u10D7\u10D4\u10D7 \u10E0\u10D0\u10DD\u10D3\u10D4\u10DC\u10DD\u10D1\u10D0" });
+    try {
+      const result = adminAddInvitations(db, req.params.eventId, req.params.regId, actorOf(req), parsed.data.quantity);
+      onChange(req.params.eventId);
+      res.json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+  router.post("/events/:eventId/invites/registrations/:regId/quantity", requireAuth, canRevoke, (req, res) => {
+    const parsed = z.object({ total: z.number().int().min(0).max(1e3) }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "\u10DB\u10D8\u10E3\u10D7\u10D8\u10D7\u10D4\u10D7 \u10E0\u10D0\u10DD\u10D3\u10D4\u10DC\u10DD\u10D1\u10D0" });
+    try {
+      const result = adminSetQuantity(db, req.params.eventId, req.params.regId, actorOf(req), parsed.data.total);
+      onChange(req.params.eventId);
+      res.json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+  router.post("/events/:eventId/invites/registrations/:regId/revoke-all", requireAuth, canRevoke, (req, res) => {
+    const reason = String(req.body?.reason || "").slice(0, 300);
+    try {
+      const result = adminRevokeAll(db, req.params.eventId, req.params.regId, actorOf(req), reason);
+      onChange(req.params.eventId);
+      res.json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+  router.post("/events/:eventId/invites/registrations/:regId/block", requireAuth, canRevoke, (req, res) => {
+    const parsed = z.object({ blocked: z.boolean() }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10D7\u10EE\u10DD\u10D5\u10DC\u10D0" });
+    try {
+      res.json(adminSetBlocked(db, req.params.eventId, req.params.regId, actorOf(req), parsed.data.blocked));
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+  router.post("/events/:eventId/invites/passes/:passId/revoke", requireAuth, canRevoke, (req, res) => {
+    const reason = String(req.body?.reason || "").slice(0, 300);
+    try {
+      const result = adminRevokeInvitation(db, req.params.eventId, req.params.passId, actorOf(req), reason);
+      onChange(req.params.eventId);
+      res.json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+  router.post("/events/:eventId/invites/passes/:passId/reactivate", requireAuth, canIssue, (req, res) => {
+    try {
+      const result = adminReactivateInvitation(db, req.params.eventId, req.params.passId, actorOf(req));
+      onChange(req.params.eventId);
+      res.json(result);
+    } catch (err) {
+      sendError(res, err);
+    }
+  });
+}
+
+// src/server/workspaceRoutes.ts
+import { z as z2 } from "zod";
+
+// src/server/services/analyticsService.ts
+function getEventLiveStats(db, eventId) {
+  const event = db.prepare("SELECT id, name, total_capacity, estimated_attendees, status, auto_admit_on_scan FROM events WHERE id = ?").get(eventId);
+  if (!event) return null;
+  const passAgg = db.prepare(`
+      SELECT
+        COUNT(CASE WHEN status = 'active' THEN 1 END) as active_passes,
+        COUNT(CASE WHEN status = 'revoked' THEN 1 END) as revoked_passes,
+        COALESCE(SUM(CASE WHEN status = 'active' THEN allowed_admissions ELSE 0 END), 0) as expected_attendees,
+        COUNT(CASE WHEN status = 'active' AND used_admissions > 0 THEN 1 END) as unique_passes_used
+      FROM passes
+      WHERE event_id = ?
+    `).get(eventId);
+  const admAgg = db.prepare(`
+      SELECT
+        COALESCE(SUM(people_count), 0) as total_people_admitted,
+        COALESCE(SUM(CASE WHEN method = 'qr' THEN people_count ELSE 0 END), 0) as qr_admissions,
+        COALESCE(SUM(CASE WHEN method = 'manual' THEN people_count ELSE 0 END), 0) as manual_admissions
+      FROM admission_transactions
+      WHERE event_id = ?
+    `).get(eventId);
+  const totalExpected = Number(passAgg.expected_attendees || 0);
+  const totalAdmitted = Math.max(0, Number(admAgg.total_people_admitted || 0));
+  const categoryRows = db.prepare(`
+      SELECT
+        tc.id,
+        tc.name,
+        tc.color,
+        tc.total_quantity,
+        tc.price_gel,
+        tc.max_admissions_per_pass,
+        COUNT(CASE WHEN p.status = 'active' THEN 1 END) as issued_count,
+        COUNT(CASE WHEN p.status = 'revoked' THEN 1 END) as revoked_count,
+        COUNT(CASE WHEN p.status = 'active' AND p.used_admissions > 0 THEN 1 END) as unique_used_count,
+        COALESCE(SUM(CASE WHEN p.status = 'active' THEN p.used_admissions ELSE 0 END), 0) as checked_in_people,
+        COALESCE(SUM(CASE WHEN p.status = 'active' THEN p.allowed_admissions ELSE 0 END), 0) as expected_people
+      FROM ticket_categories tc
+      LEFT JOIN passes p ON p.category_id = tc.id
+      WHERE tc.event_id = ?
+      GROUP BY tc.id
+      ORDER BY tc.total_quantity DESC
+    `).all(eventId);
+  const totalAllocated = categoryRows.reduce((s, r) => s + Number(r.total_quantity || 0), 0);
+  const byGate = db.prepare(`
+      SELECT
+        COALESCE(eg.id, 'unassigned') as gate_id,
+        COALESCE(eg.name, '\u10E1\u10E2\u10D0\u10DC\u10D3\u10D0\u10E0\u10E2\u10E3\u10DA\u10D8 \u10E8\u10D4\u10E1\u10D0\u10E1\u10D5\u10DA\u10D4\u10DA\u10D8') as gate_name,
+        COALESCE(SUM(at.people_count), 0) as people_admitted,
+        COUNT(CASE WHEN at.action_type = 'admit' AND at.status = 'committed' THEN 1 END) as scan_count
+      FROM admission_transactions at
+      LEFT JOIN entry_gates eg ON eg.id = at.gate_id
+      WHERE at.event_id = ?
+      GROUP BY gate_id, gate_name
+      ORDER BY people_admitted DESC
+    `).all(eventId);
+  const byOperator = db.prepare(`
+      SELECT
+        COALESCE(u.id, 'system') as operator_id,
+        COALESCE(u.full_name, 'System') as operator_name,
+        COALESCE(SUM(at.people_count), 0) as people_admitted,
+        COUNT(CASE WHEN at.action_type = 'admit' AND at.status = 'committed' THEN 1 END) as checkins_count
+      FROM admission_transactions at
+      LEFT JOIN users u ON u.id = at.operator_user_id
+      WHERE at.event_id = ?
+      GROUP BY operator_id, operator_name
+      ORDER BY people_admitted DESC
+    `).all(eventId);
+  const byHour = db.prepare(`
+      SELECT
+        substr(created_at, 1, 13) || ':00' as hour_bucket,
+        COALESCE(SUM(people_count), 0) as people_admitted
+      FROM admission_transactions
+      WHERE event_id = ?
+      GROUP BY hour_bucket
+      ORDER BY hour_bucket ASC
+    `).all(eventId);
+  const scanAttemptCounts = db.prepare(`
+      SELECT
+        COUNT(CASE WHEN result_code = 'INVALID' THEN 1 END) as invalid_attempts,
+        COUNT(CASE WHEN result_code = 'REVOKED' THEN 1 END) as revoked_attempts,
+        COUNT(CASE WHEN result_code IN ('ALREADY_USED', 'WRONG_ZONE', 'WRONG_GATE', 'WRONG_EVENT', 'EXPIRED') THEN 1 END) as denied_attempts
+      FROM scan_attempts
+      WHERE event_id = ?
+    `).get(eventId);
+  const zoneActivity = db.prepare(`
+      SELECT
+        az.id as zone_id,
+        az.name as zone_name,
+        az.capacity as zone_capacity,
+        az.is_restricted,
+        COUNT(CASE WHEN azl.direction = 'entry' AND azl.result = 'granted' THEN 1 END) as entries,
+        COUNT(CASE WHEN azl.direction = 'exit' AND azl.result = 'granted' THEN 1 END) as exits,
+        COUNT(CASE WHEN azl.result = 'denied' THEN 1 END) as denied
+      FROM access_zones az
+      LEFT JOIN access_zone_logs azl ON azl.zone_id = az.id
+      WHERE az.event_id = ?
+      GROUP BY az.id
+      ORDER BY az.is_restricted ASC, az.name ASC
+    `).all(eventId);
+  return {
+    eventId: String(event.id),
+    eventName: String(event.name),
+    status: String(event.status),
+    autoAdmitOnScan: event.auto_admit_on_scan === 1,
+    totalCapacity: Number(event.total_capacity || 0),
+    totalAllocated,
+    totalIssuedPasses: Number(passAgg.active_passes || 0),
+    totalRevokedPasses: Number(passAgg.revoked_passes || 0),
+    totalExpectedAttendees: totalExpected,
+    uniquePassesUsed: Number(passAgg.unique_passes_used || 0),
+    totalPeopleAdmitted: totalAdmitted,
+    remainingAdmissionAllowances: Math.max(0, totalExpected - totalAdmitted),
+    remainingCapacity: Math.max(0, Number(event.total_capacity || 0) - totalAdmitted),
+    qrAdmissions: Math.max(0, Number(admAgg.qr_admissions || 0)),
+    manualAdmissions: Math.max(0, Number(admAgg.manual_admissions || 0)),
+    invalidScanAttempts: Number(scanAttemptCounts.invalid_attempts || 0),
+    revokedPassAttempts: Number(scanAttemptCounts.revoked_attempts || 0),
+    deniedEntries: Number(scanAttemptCounts.denied_attempts || 0),
+    byCategory: categoryRows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      color: String(r.color),
+      totalQuantity: Number(r.total_quantity),
+      issuedCount: Number(r.issued_count),
+      remainingCount: Math.max(0, Number(r.total_quantity) - Number(r.issued_count)),
+      revokedCount: Number(r.revoked_count),
+      uniqueUsedCount: Number(r.unique_used_count),
+      checkedInPeople: Number(r.checked_in_people),
+      expectedPeople: Number(r.expected_people),
+      priceGel: Number(r.price_gel || 0)
+    })),
+    byGate,
+    byOperator,
+    byHour,
+    zoneActivity: zoneActivity.map((z4) => ({
+      zoneId: String(z4.zone_id),
+      zoneName: String(z4.zone_name),
+      capacity: Number(z4.zone_capacity),
+      isRestricted: z4.is_restricted === 1,
+      entries: Number(z4.entries),
+      exits: Number(z4.exits),
+      currentOccupancy: Math.max(0, Number(z4.entries) - Number(z4.exits)),
+      denied: Number(z4.denied)
+    }))
+  };
+}
+
+// src/server/workspaceRoutes.ts
+function registerWorkspaceRoutes(router, db, requireAuth, onChange) {
+  function resolvePassEvent(code, organizationId) {
+    const raw = code.trim();
+    const byToken = db.prepare(`
+        SELECT p.id as pass_id, p.event_id FROM qr_credentials qc
+        JOIN passes p ON p.id = qc.pass_id
+        JOIN events e ON e.id = p.event_id
+        WHERE qc.token_hash = ? AND e.organization_id = ?
+        LIMIT 1
+      `).get(hashQrToken(raw), organizationId);
+    if (byToken) return { eventId: byToken.event_id, passId: byToken.pass_id };
+    const byNumber = db.prepare(`
+        SELECT p.id as pass_id, p.event_id FROM passes p
+        JOIN events e ON e.id = p.event_id
+        WHERE p.ticket_number = ? AND e.organization_id = ?
+        LIMIT 1
+      `).get(raw.toUpperCase(), organizationId);
+    return byNumber ? { eventId: byNumber.event_id, passId: byNumber.pass_id } : null;
+  }
+  function resolveEventIdForPass(passId, organizationId) {
+    const row = db.prepare("SELECT p.event_id FROM passes p JOIN events e ON e.id = p.event_id WHERE p.id = ? AND e.organization_id = ?").get(passId, organizationId);
+    return row?.event_id ?? null;
+  }
+  function scopedGateZone(eventId, gateId, zoneId) {
+    const gate = gateId ? db.prepare("SELECT id FROM entry_gates WHERE id = ? AND event_id = ?").get(gateId, eventId) : void 0;
+    const zone = zoneId ? db.prepare("SELECT id FROM access_zones WHERE id = ? AND event_id = ?").get(zoneId, eventId) : void 0;
+    return { gateId: gate?.id ?? null, zoneId: zone?.id ?? null, zoneMismatch: Boolean(zoneId) && !zone };
+  }
+  function withEventPermission(req, res, eventId, permission, fn) {
+    req.body = { ...req.body || {}, eventId };
+    createRequireEventPermission(db, permission)(req, res, fn);
+  }
+  const eventMeta = (eventId) => db.prepare("SELECT id, name, venue_name, start_at FROM events WHERE id = ?").get(eventId);
+  router.post("/checkin/verify", requireAuth, (req, res) => {
+    const parsed = z2.object({
+      code: z2.string().min(1).max(500),
+      gateId: z2.string().nullable().optional(),
+      zoneId: z2.string().nullable().optional(),
+      isZoneCheckpoint: z2.boolean().optional(),
+      hintEventId: z2.string().nullable().optional()
+    }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "\u10D9\u10DD\u10D3\u10D8 \u10EA\u10D0\u10E0\u10D8\u10D4\u10DA\u10D8\u10D0" });
+    const d = parsed.data;
+    const found = resolvePassEvent(d.code, req.auth.organizationId);
+    if (!found) {
+      if (d.hintEventId) {
+        const hint = db.prepare("SELECT id FROM events WHERE id = ? AND organization_id = ?").get(d.hintEventId, req.auth.organizationId);
+        if (hint) {
+          db.prepare(`
+            INSERT INTO scan_attempts (id, event_id, operator_user_id, raw_token_prefix, result_code, message)
+            VALUES (?, ?, ?, ?, 'INVALID', '\u10D0\u10E0\u10D0\u10D5\u10D0\u10DA\u10D8\u10D3\u10E3\u10E0\u10D8 QR \u10D9\u10DD\u10D3\u10D8')
+          `).run(generateId("scn"), d.hintEventId, req.auth.id, d.code.trim().slice(0, 12));
+        }
+      }
+      return res.json({ status: "INVALID", canAdmit: false, canReenter: false, messageKa: "\u10D0\u10E0\u10D0\u10D5\u10D0\u10DA\u10D8\u10D3\u10E3\u10E0\u10D8 QR \u10D9\u10DD\u10D3\u10D8", messageEn: "Invalid QR code" });
+    }
+    const permission = d.isZoneCheckpoint ? "checkin:zone_scan" : "checkin:scan";
+    withEventPermission(req, res, found.eventId, permission, () => {
+      const scoped = scopedGateZone(found.eventId, d.gateId, d.zoneId);
+      if (d.isZoneCheckpoint && scoped.zoneMismatch) {
+        return res.json({
+          status: "WRONG_EVENT",
+          canAdmit: false,
+          canReenter: false,
+          messageKa: "\u10D4\u10E1 \u10D1\u10D8\u10DA\u10D4\u10D7\u10D8 \u10E1\u10EE\u10D5\u10D0 \u10E6\u10DD\u10DC\u10D8\u10E1\u10EB\u10D8\u10D4\u10D1\u10D8\u10E1\u10D0\u10D0 \u2014 \u10D0\u10DB \u10D6\u10DD\u10DC\u10D0\u10E8\u10D8 \u10E8\u10D4\u10E1\u10D5\u10DA\u10D0 \u10D0\u10E0 \u10E8\u10D4\u10D8\u10EB\u10DA\u10D4\u10D1\u10D0",
+          messageEn: "This pass belongs to another event \u2014 not valid in this zone",
+          event: eventMeta(found.eventId)
+        });
+      }
+      const result = verifyQrForEvent(db, {
+        eventId: found.eventId,
+        code: d.code,
+        gateId: scoped.gateId,
+        zoneId: scoped.zoneId,
+        operatorUserId: req.auth.id,
+        isZoneCheckpoint: d.isZoneCheckpoint
+      });
+      res.json({ ...result, event: eventMeta(found.eventId), gateId: scoped.gateId });
+    });
+  });
+  router.post("/checkin/admit", requireAuth, (req, res) => {
+    const parsed = z2.object({
+      passId: z2.string().min(1),
+      gateId: z2.string().nullable().optional(),
+      zoneId: z2.string().nullable().optional(),
+      method: z2.enum(["qr", "manual"]).default("qr"),
+      peopleCount: z2.number().int().min(1).max(50).default(1),
+      idempotencyKey: z2.string().min(4).max(120),
+      isZoneCheckpoint: z2.boolean().optional(),
+      isReentry: z2.boolean().optional(),
+      zoneDirection: z2.enum(["entry", "exit"]).optional(),
+      notes: z2.string().max(400).optional()
+    }).safeParse(req.body);
+    if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10E8\u10D4\u10E1\u10D5\u10DA\u10D8\u10E1 \u10DB\u10DD\u10D7\u10EE\u10DD\u10D5\u10DC\u10D0" });
+    const d = parsed.data;
+    const eventId = resolveEventIdForPass(d.passId, req.auth.organizationId);
+    if (!eventId) return res.status(404).json({ error: "\u10D1\u10D8\u10DA\u10D4\u10D7\u10D8 \u10D5\u10D4\u10E0 \u10DB\u10DD\u10D8\u10EB\u10D4\u10D1\u10DC\u10D0", code: "PASS_NOT_FOUND" });
+    withEventPermission(req, res, eventId, d.isZoneCheckpoint ? "checkin:zone_scan" : "checkin:scan", () => {
+      const scoped = scopedGateZone(eventId, d.gateId, d.zoneId);
+      try {
+        const result = admitPassTransaction(db, {
+          eventId,
+          passId: d.passId,
+          operatorUserId: req.auth.id,
+          gateId: scoped.gateId,
+          zoneId: scoped.zoneId,
+          method: d.method,
+          peopleCount: d.peopleCount,
+          idempotencyKey: d.idempotencyKey,
+          isZoneCheckpoint: d.isZoneCheckpoint,
+          isReentry: d.isReentry,
+          zoneDirection: d.zoneDirection,
+          notes: d.notes
+        });
+        onChange(eventId);
+        res.json({ ...result, eventId });
+      } catch (err) {
+        if (err instanceof CheckinError) return res.status(err.statusCode).json({ error: err.message, code: err.code });
+        throw err;
+      }
+    });
+  });
+  router.get("/events/:eventId/summary", requireAuth, createRequireEventPermission(db, "event:view"), (req, res) => {
+    const { eventId } = req.params;
+    const stats = getEventLiveStats(db, eventId);
+    const ev = getEventInviteRow(db, eventId);
+    const guests = db.prepare(`
+        SELECT COUNT(*) as total,
+          COUNT(CASE WHEN EXISTS (
+            SELECT 1 FROM passes p WHERE p.guest_id = g.id AND p.used_admissions > 0
+          ) THEN 1 END) as checked_in,
+          COUNT(CASE WHEN g.is_vip = 1 THEN 1 END) as vip
+        FROM guests g
+        WHERE g.event_id = ? AND NOT EXISTS (SELECT 1 FROM invitation_registrations r WHERE r.guest_id = g.id)
+      `).get(eventId);
+    const scans = db.prepare(`
+        SELECT result_code, COUNT(*) as cnt FROM scan_attempts WHERE event_id = ? GROUP BY result_code
+      `).all(eventId);
+    const lastEntries = db.prepare(`
+        SELECT at.created_at, at.people_count, at.method, g.full_name as guest_name, tc.name as category_name, p.ticket_number
+        FROM admission_transactions at
+        JOIN passes p ON p.id = at.pass_id
+        JOIN ticket_categories tc ON tc.id = p.category_id
+        LEFT JOIN guests g ON g.id = p.guest_id
+        WHERE at.event_id = ? AND at.action_type = 'admit' AND at.status = 'committed'
+        ORDER BY at.created_at DESC LIMIT 15
+      `).all(eventId);
+    res.json({
+      stats,
+      invites: { ...getInviteStats(db, ev), enabled: ev.invite_enabled === 1 },
+      guests: { total: Number(guests.total || 0), checkedIn: Number(guests.checked_in || 0), vip: Number(guests.vip || 0) },
+      deniedScans: Object.fromEntries(scans.map((s) => [s.result_code, Number(s.cnt)])),
+      lastEntries
+    });
+  });
+}
+
 // src/server/services/passService.ts
 function nextTicketNumber(prefix = "EF") {
   const rand = Math.floor(1e5 + Math.random() * 9e5);
@@ -1344,9 +2602,9 @@ function revokePassTransaction(db, params) {
     }
     db.prepare(`
       UPDATE passes
-      SET status = 'revoked', revoked_at = datetime('now'), revoked_reason = ?
+      SET status = 'revoked', revoked_at = datetime('now'), revoked_reason = ?, revoked_by = ?
       WHERE id = ?
-    `).run(params.reason || "\u10D2\u10D0\u10E3\u10E5\u10DB\u10D4\u10D1\u10E3\u10DA\u10D8\u10D0 \u10D0\u10D3\u10DB\u10D8\u10DC\u10D8\u10E1\u10E2\u10E0\u10D0\u10E2\u10DD\u10E0\u10D8\u10E1 \u10DB\u10D8\u10D4\u10E0", params.passId);
+    `).run(params.reason || "\u10D2\u10D0\u10E3\u10E5\u10DB\u10D4\u10D1\u10E3\u10DA\u10D8\u10D0 \u10D0\u10D3\u10DB\u10D8\u10DC\u10D8\u10E1\u10E2\u10E0\u10D0\u10E2\u10DD\u10E0\u10D8\u10E1 \u10DB\u10D8\u10D4\u10E0", params.actorUserId, params.passId);
     db.prepare("UPDATE qr_credentials SET is_active = 0 WHERE pass_id = ?").run(params.passId);
     db.prepare(`
       UPDATE ticket_categories
@@ -1780,6 +3038,127 @@ function createApiRouter(db) {
   router.get("/health", (_req, res) => {
     res.json({ status: "ok", timestamp: (/* @__PURE__ */ new Date()).toISOString() });
   });
+  router.get("/ai/status", requireAuth, (_req, res) => {
+    const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+    res.json({
+      configured: Boolean(apiKey),
+      provider: "Google AI Studio",
+      model: process.env.GEMINI_MODEL || "gemini-flash-latest"
+    });
+  });
+  router.post("/ai/event-draft", requireAuth, async (req, res) => {
+    const auth = req.auth;
+    const canUseEventAi = hasPermission(auth.orgRoleCode, "event:create", auth.customGrants, auth.customRevokes) || hasPermission(auth.orgRoleCode, "event:edit", auth.customGrants, auth.customRevokes);
+    if (!canUseEventAi) {
+      return res.status(403).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10D0\u10D9\u10DB\u10D0\u10E0\u10D8\u10E1\u10D8 \u10E3\u10E4\u10DA\u10D4\u10D1\u10D4\u10D1\u10D8 AI \u10D0\u10E1\u10D8\u10E1\u10E2\u10D4\u10DC\u10E2\u10D8\u10E1 \u10D2\u10D0\u10DB\u10DD\u10E1\u10D0\u10E7\u10D4\u10DC\u10D4\u10D1\u10DA\u10D0\u10D3" });
+    }
+    if (!checkRateLimit(`ai-event-draft:${auth.id}`, 10, 6e4)) {
+      return res.status(429).json({ error: "AI \u10DB\u10DD\u10D7\u10EE\u10DD\u10D5\u10DC\u10D4\u10D1\u10D8\u10E1 \u10DA\u10D8\u10DB\u10D8\u10E2\u10D8 \u10D0\u10DB\u10DD\u10D8\u10EC\u10E3\u10E0\u10D0. \u10E1\u10EA\u10D0\u10D3\u10D4\u10D7 \u10D4\u10E0\u10D7 \u10EC\u10E3\u10D7\u10E8\u10D8." });
+    }
+    const schema = z3.object({
+      brief: z3.string().trim().min(10).max(1500),
+      language: z3.enum(["ka", "en"]).default("ka"),
+      current: z3.object({
+        name: z3.string().max(160).optional(),
+        description: z3.string().max(2e3).optional(),
+        venueName: z3.string().max(160).optional(),
+        location: z3.string().max(240).optional(),
+        totalCapacity: z3.number().int().min(1).max(1e6).optional()
+      }).optional()
+    });
+    const parsed = schema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "AI \u10D3\u10D0\u10D5\u10D0\u10DA\u10D4\u10D1\u10D0 \u10E3\u10DC\u10D3\u10D0 \u10E8\u10D4\u10D8\u10EA\u10D0\u10D5\u10D3\u10D4\u10E1 \u10DB\u10D8\u10DC\u10D8\u10DB\u10E3\u10DB 10 \u10E1\u10D8\u10DB\u10D1\u10DD\u10DA\u10DD\u10E1" });
+    }
+    const apiKey = process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({
+        error: "Google AI Studio \u10D0\u10E0 \u10D0\u10E0\u10D8\u10E1 \u10D3\u10D0\u10D9\u10D0\u10D5\u10E8\u10D8\u10E0\u10D4\u10D1\u10E3\u10DA\u10D8. \u10E1\u10D4\u10E0\u10D5\u10D4\u10E0\u10D6\u10D4 \u10D3\u10D0\u10D0\u10DB\u10D0\u10E2\u10D4\u10D7 GEMINI_API_KEY.",
+        code: "AI_NOT_CONFIGURED"
+      });
+    }
+    const outputSchema = z3.object({
+      name: z3.string().min(2).max(160),
+      description: z3.string().min(20).max(1200),
+      venueName: z3.string().min(2).max(160),
+      location: z3.string().min(2).max(240),
+      totalCapacity: z3.number().int().min(20).max(1e6),
+      estimatedAttendees: z3.number().int().min(1).max(1e6),
+      hasVip: z3.boolean(),
+      generalQuantity: z3.number().int().min(1).max(1e6),
+      vipQuantity: z3.number().int().min(0).max(1e6),
+      generalPriceGel: z3.number().min(0).max(1e5),
+      vipPriceGel: z3.number().min(0).max(1e5)
+    });
+    try {
+      const ai = new GoogleGenAI({ apiKey });
+      const response = await ai.models.generateContent({
+        model: process.env.GEMINI_MODEL || "gemini-flash-latest",
+        contents: JSON.stringify({
+          request: parsed.data.brief,
+          existingDraft: parsed.data.current || null,
+          currency: "GEL",
+          market: "Georgia"
+        }),
+        config: {
+          abortSignal: AbortSignal.timeout(3e4),
+          temperature: 0.65,
+          maxOutputTokens: 1200,
+          responseMimeType: "application/json",
+          responseJsonSchema: {
+            type: "object",
+            additionalProperties: false,
+            required: [
+              "name",
+              "description",
+              "venueName",
+              "location",
+              "totalCapacity",
+              "estimatedAttendees",
+              "hasVip",
+              "generalQuantity",
+              "vipQuantity",
+              "generalPriceGel",
+              "vipPriceGel"
+            ],
+            properties: {
+              name: { type: "string" },
+              description: { type: "string" },
+              venueName: { type: "string" },
+              location: { type: "string" },
+              totalCapacity: { type: "integer" },
+              estimatedAttendees: { type: "integer" },
+              hasVip: { type: "boolean" },
+              generalQuantity: { type: "integer" },
+              vipQuantity: { type: "integer" },
+              generalPriceGel: { type: "number" },
+              vipPriceGel: { type: "number" }
+            }
+          },
+          systemInstruction: parsed.data.language === "ka" ? "\u10E8\u10D4\u10DC \u10EE\u10D0\u10E0 \u10D2\u10D0\u10DB\u10DD\u10EA\u10D3\u10D8\u10DA\u10D8 \u10E6\u10DD\u10DC\u10D8\u10E1\u10EB\u10D8\u10D4\u10D1\u10D4\u10D1\u10D8\u10E1 \u10DE\u10E0\u10DD\u10D3\u10D8\u10E3\u10E1\u10D4\u10E0\u10D8 \u10E1\u10D0\u10E5\u10D0\u10E0\u10D7\u10D5\u10D4\u10DA\u10DD\u10E8\u10D8. \u10D3\u10D0\u10D0\u10D1\u10E0\u10E3\u10DC\u10D4 \u10E0\u10D4\u10D0\u10DA\u10D8\u10E1\u10E2\u10E3\u10E0\u10D8, \u10DB\u10DD\u10D9\u10DA\u10D4 \u10D3\u10D0 \u10D2\u10D0\u10DB\u10D0\u10E0\u10D7\u10E3\u10DA\u10D8 \u10E5\u10D0\u10E0\u10D7\u10E3\u10DA\u10D8 \u10E2\u10D4\u10E5\u10E1\u10E2\u10D8. \u10E0\u10D8\u10EA\u10EE\u10D5\u10D4\u10D1\u10D8 \u10E3\u10DC\u10D3\u10D0 \u10D8\u10E7\u10DD\u10E1 \u10DE\u10E0\u10D0\u10E5\u10E2\u10D8\u10D9\u10E3\u10DA\u10D8 \u10D3\u10D0 \u10D1\u10D8\u10DA\u10D4\u10D7\u10D4\u10D1\u10D8\u10E1 \u10E0\u10D0\u10DD\u10D3\u10D4\u10DC\u10DD\u10D1\u10D0 \u10D0\u10E0 \u10E3\u10DC\u10D3\u10D0 \u10D0\u10E6\u10D4\u10DB\u10D0\u10E2\u10D4\u10D1\u10DD\u10D3\u10D4\u10E1 \u10E2\u10D4\u10D5\u10D0\u10D3\u10DD\u10D1\u10D0\u10E1." : "You are an experienced event producer in Georgia. Return concise, polished English copy and realistic operational numbers. Ticket quantities must not exceed capacity."
+        }
+      });
+      const json = response.text ? JSON.parse(response.text) : null;
+      const draft = outputSchema.parse(json);
+      const totalCapacity = draft.totalCapacity;
+      const vipQuantity = draft.hasVip ? Math.min(draft.vipQuantity, totalCapacity) : 0;
+      const generalQuantity = Math.min(draft.generalQuantity, Math.max(1, totalCapacity - vipQuantity));
+      res.json({
+        draft: {
+          ...draft,
+          totalCapacity,
+          estimatedAttendees: Math.min(draft.estimatedAttendees, totalCapacity),
+          vipQuantity,
+          generalQuantity,
+          vipPriceGel: draft.hasVip ? draft.vipPriceGel : 0
+        },
+        model: process.env.GEMINI_MODEL || "gemini-flash-latest"
+      });
+    } catch (error) {
+      console.error("Gemini event draft failed:", error instanceof Error ? error.message : error);
+      res.status(502).json({ error: "AI \u10D0\u10E1\u10D8\u10E1\u10E2\u10D4\u10DC\u10E2\u10DB\u10D0 \u10DE\u10D0\u10E1\u10E3\u10EE\u10D8 \u10D5\u10D4\u10E0 \u10DB\u10DD\u10D0\u10DB\u10D6\u10D0\u10D3\u10D0. \u10E1\u10EA\u10D0\u10D3\u10D4\u10D7 \u10EE\u10D4\u10DA\u10D0\u10EE\u10DA\u10D0." });
+    }
+  });
   router.get("/auth/setup-status", (_req, res) => {
     const row = db.prepare("SELECT COUNT(*) as cnt FROM users").get();
     const demoEnabled = process.env.NODE_ENV !== "production" && process.env.ENABLE_DEMO_SEED !== "false";
@@ -1793,11 +3172,11 @@ function createApiRouter(db) {
     if (Number(countRow.cnt) > 0) {
       return res.status(403).json({ error: "\u10E1\u10D8\u10E1\u10E2\u10D4\u10DB\u10D0 \u10E3\u10D9\u10D5\u10D4 \u10D8\u10DC\u10D8\u10EA\u10D8\u10D0\u10DA\u10D8\u10D6\u10D4\u10D1\u10E3\u10DA\u10D8\u10D0" });
     }
-    const schema = z.object({
-      organizationName: z.string().min(2).max(120),
-      fullName: z.string().min(2).max(120),
-      email: z.string().email(),
-      password: z.string().min(8).max(100)
+    const schema = z3.object({
+      organizationName: z3.string().min(2).max(120),
+      fullName: z3.string().min(2).max(120),
+      email: z3.string().email(),
+      password: z3.string().min(8).max(100)
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1846,9 +3225,9 @@ function createApiRouter(db) {
     if (!checkRateLimit(`login:${ip}`, 30, 6e4)) {
       return res.status(429).json({ error: "\u10EB\u10D0\u10DA\u10D8\u10D0\u10DC \u10D1\u10D4\u10D5\u10E0\u10D8 \u10DB\u10EA\u10D3\u10D4\u10DA\u10DD\u10D1\u10D0, \u10E1\u10EA\u10D0\u10D3\u10D4\u10D7 1 \u10EC\u10E3\u10D7\u10E8\u10D8" });
     }
-    const schema = z.object({
-      email: z.string().email(),
-      password: z.string().min(1)
+    const schema = z3.object({
+      email: z3.string().email(),
+      password: z3.string().min(1)
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1906,10 +3285,10 @@ function createApiRouter(db) {
     });
   });
   router.patch("/auth/profile", requireAuth, async (req, res) => {
-    const schema = z.object({
-      fullName: z.string().min(2).max(120).optional(),
-      phone: z.string().max(40).optional(),
-      newPassword: z.string().min(8).max(100).optional()
+    const schema = z3.object({
+      fullName: z3.string().min(2).max(120).optional(),
+      phone: z3.string().max(40).optional(),
+      newPassword: z3.string().min(8).max(100).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) {
@@ -1929,7 +3308,7 @@ function createApiRouter(db) {
     res.json({ ok: true });
   });
   router.post("/auth/forgot-password", (req, res) => {
-    const schema = z.object({ email: z.string().email() });
+    const schema = z3.object({ email: z3.string().email() });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10DB\u10D8\u10E3\u10D7\u10D8\u10D7\u10D4\u10D7 \u10E1\u10EC\u10DD\u10E0\u10D8 \u10D4\u10DA. \u10E4\u10DD\u10E1\u10E2\u10D0" });
     const user = db.prepare("SELECT id FROM users WHERE LOWER(email) = LOWER(?)").get(parsed.data.email);
@@ -1944,10 +3323,10 @@ function createApiRouter(db) {
     res.json({ ok: true, message: "\u10D0\u10E6\u10D3\u10D2\u10D4\u10DC\u10D8\u10E1 \u10D9\u10DD\u10D3\u10D8 \u10D2\u10D4\u10DC\u10D4\u10E0\u10D8\u10E0\u10D4\u10D1\u10E3\u10DA\u10D8\u10D0", devPreviewCode });
   });
   router.post("/auth/reset-password", async (req, res) => {
-    const schema = z.object({
-      email: z.string().email(),
-      code: z.string().min(4),
-      newPassword: z.string().min(8)
+    const schema = z3.object({
+      email: z3.string().email(),
+      code: z3.string().min(4),
+      newPassword: z3.string().min(8)
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8 \u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8\u10D0" });
@@ -1967,10 +3346,10 @@ function createApiRouter(db) {
     res.json({ organization: org });
   });
   router.patch("/organization", requireAuth, requireOrgPermission("org:manage"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(2).max(120).optional(),
-      default_language: z.enum(["ka", "en"]).optional(),
-      timezone: z.string().min(2).max(64).optional()
+    const schema = z3.object({
+      name: z3.string().min(2).max(120).optional(),
+      default_language: z3.enum(["ka", "en"]).optional(),
+      timezone: z3.string().min(2).max(64).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -2009,12 +3388,12 @@ function createApiRouter(db) {
     res.json({ staff: rows, eventAssignments: assignments });
   });
   router.post("/staff/invite", requireAuth, requireOrgPermission("staff:manage"), async (req, res) => {
-    const schema = z.object({
-      email: z.string().email(),
-      fullName: z.string().min(2).max(120),
-      phone: z.string().max(40).optional(),
-      password: z.string().min(8).max(100),
-      roleCode: z.enum([
+    const schema = z3.object({
+      email: z3.string().email(),
+      fullName: z3.string().min(2).max(120),
+      phone: z3.string().max(40).optional(),
+      password: z3.string().min(8).max(100),
+      roleCode: z3.enum([
         "org_admin",
         "event_manager",
         "ticket_manager",
@@ -2023,9 +3402,9 @@ function createApiRouter(db) {
         "vip_staff",
         "analyst"
       ]),
-      eventId: z.string().optional(),
-      assignedGateId: z.string().nullable().optional(),
-      allowedZoneIds: z.array(z.string()).optional()
+      eventId: z3.string().optional(),
+      assignedGateId: z3.string().nullable().optional(),
+      allowedZoneIds: z3.array(z3.string()).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8", details: parsed.error.flatten() });
@@ -2077,9 +3456,9 @@ function createApiRouter(db) {
     res.status(201).json({ id: userId });
   });
   router.patch("/staff/:userId", requireAuth, requireOrgPermission("staff:manage"), (req, res) => {
-    const schema = z.object({
-      isActive: z.boolean().optional(),
-      roleCode: z.enum([
+    const schema = z3.object({
+      isActive: z3.boolean().optional(),
+      roleCode: z3.enum([
         "super_admin",
         "org_admin",
         "event_manager",
@@ -2089,8 +3468,8 @@ function createApiRouter(db) {
         "vip_staff",
         "analyst"
       ]).optional(),
-      customGrants: z.array(z.string()).optional(),
-      customRevokes: z.array(z.string()).optional()
+      customGrants: z3.array(z3.string()).optional(),
+      customRevokes: z3.array(z3.string()).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -2167,24 +3546,24 @@ function createApiRouter(db) {
     res.json({ events: enriched });
   });
   router.post("/events", requireAuth, requireOrgPermission("event:create"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(2).max(160),
-      description: z.string().max(2e3).optional(),
-      venueName: z.string().min(1).max(160),
-      location: z.string().max(200).optional(),
-      startAt: z.string().min(4),
-      endAt: z.string().min(4),
-      timezone: z.string().optional(),
-      status: z.enum(["draft", "published", "active", "completed", "cancelled", "archived"]).optional(),
-      totalCapacity: z.number().int().min(1),
-      estimatedAttendees: z.number().int().min(0).optional(),
-      coverImageUrl: z.string().max(2e6).optional(),
-      autoAdmitOnScan: z.boolean().optional(),
-      hasVip: z.boolean().optional(),
-      generalQuantity: z.number().int().min(1).optional(),
-      vipQuantity: z.number().int().min(0).optional(),
-      generalPriceGel: z.number().min(0).optional(),
-      vipPriceGel: z.number().min(0).optional()
+    const schema = z3.object({
+      name: z3.string().min(2).max(160),
+      description: z3.string().max(2e3).optional(),
+      venueName: z3.string().min(1).max(160),
+      location: z3.string().max(200).optional(),
+      startAt: z3.string().min(4),
+      endAt: z3.string().min(4),
+      timezone: z3.string().optional(),
+      status: z3.enum(["draft", "published", "active", "completed", "cancelled", "archived"]).optional(),
+      totalCapacity: z3.number().int().min(1),
+      estimatedAttendees: z3.number().int().min(0).optional(),
+      coverImageUrl: z3.string().max(2e6).optional(),
+      autoAdmitOnScan: z3.boolean().optional(),
+      hasVip: z3.boolean().optional(),
+      generalQuantity: z3.number().int().min(1).optional(),
+      vipQuantity: z3.number().int().min(0).optional(),
+      generalPriceGel: z3.number().min(0).optional(),
+      vipPriceGel: z3.number().min(0).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10E6\u10DD\u10DC\u10D8\u10E1\u10EB\u10D8\u10D4\u10D1\u10D8\u10E1 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8", details: parsed.error.flatten() });
@@ -2251,18 +3630,18 @@ function createApiRouter(db) {
     res.json({ event, gates, zones, stats, eventRole: req.eventRole });
   });
   router.patch("/events/:eventId", requireAuth, createRequireEventPermission(db, "event:edit"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(2).max(160).optional(),
-      description: z.string().max(2e3).optional(),
-      venueName: z.string().min(1).max(160).optional(),
-      location: z.string().max(200).optional(),
-      startAt: z.string().optional(),
-      endAt: z.string().optional(),
-      status: z.enum(["draft", "published", "active", "completed", "cancelled", "archived"]).optional(),
-      totalCapacity: z.number().int().min(1).optional(),
-      estimatedAttendees: z.number().int().min(0).optional(),
-      autoAdmitOnScan: z.boolean().optional(),
-      hasVip: z.boolean().optional()
+    const schema = z3.object({
+      name: z3.string().min(2).max(160).optional(),
+      description: z3.string().max(2e3).optional(),
+      venueName: z3.string().min(1).max(160).optional(),
+      location: z3.string().max(200).optional(),
+      startAt: z3.string().optional(),
+      endAt: z3.string().optional(),
+      status: z3.enum(["draft", "published", "active", "completed", "cancelled", "archived"]).optional(),
+      totalCapacity: z3.number().int().min(1).optional(),
+      estimatedAttendees: z3.number().int().min(0).optional(),
+      autoAdmitOnScan: z3.boolean().optional(),
+      hasVip: z3.boolean().optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -2338,12 +3717,12 @@ function createApiRouter(db) {
     });
   });
   router.post("/events/:eventId/zones", requireAuth, createRequireEventPermission(db, "access:manage"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(2).max(100),
-      code: z.string().min(2).max(32),
-      description: z.string().max(300).optional(),
-      capacity: z.number().int().min(0).optional(),
-      isRestricted: z.boolean().optional()
+    const schema = z3.object({
+      name: z3.string().min(2).max(100),
+      code: z3.string().min(2).max(32),
+      description: z3.string().max(300).optional(),
+      capacity: z3.number().int().min(0).optional(),
+      isRestricted: z3.boolean().optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10D6\u10DD\u10DC\u10D8\u10E1 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -2360,11 +3739,11 @@ function createApiRouter(db) {
     res.status(201).json({ zone: db.prepare("SELECT * FROM access_zones WHERE id = ?").get(id) });
   });
   router.post("/events/:eventId/gates", requireAuth, createRequireEventPermission(db, "access:manage"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(2).max(100),
-      code: z.string().min(2).max(32),
-      gateType: z.enum(["main", "vip", "backstage", "staff", "media"]).optional(),
-      zoneId: z.string().nullable().optional()
+    const schema = z3.object({
+      name: z3.string().min(2).max(100),
+      code: z3.string().min(2).max(32),
+      gateType: z3.enum(["main", "vip", "backstage", "staff", "media"]).optional(),
+      zoneId: z3.string().nullable().optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10D2\u10D4\u10D8\u10D7\u10D8\u10E1 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -2391,12 +3770,12 @@ function createApiRouter(db) {
     res.json({ staff: rows });
   });
   router.post("/events/:eventId/staff", requireAuth, createRequireEventPermission(db, "staff:manage"), (req, res) => {
-    const schema = z.object({
-      userId: z.string(),
-      roleCode: z.enum(["event_manager", "ticket_manager", "door_supervisor", "door_staff", "vip_staff", "analyst"]),
-      assignedGateId: z.string().nullable().optional(),
-      allowedZoneIds: z.array(z.string()).optional(),
-      isActive: z.boolean().optional()
+    const schema = z3.object({
+      userId: z3.string(),
+      roleCode: z3.enum(["event_manager", "ticket_manager", "door_supervisor", "door_staff", "vip_staff", "analyst"]),
+      assignedGateId: z3.string().nullable().optional(),
+      allowedZoneIds: z3.array(z3.string()).optional(),
+      isActive: z3.boolean().optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -2445,19 +3824,19 @@ function createApiRouter(db) {
     res.json({ categories: rows });
   });
   router.post("/events/:eventId/categories", requireAuth, createRequireEventPermission(db, "category:manage"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(1).max(100),
-      color: z.string().min(3).max(20).optional(),
-      description: z.string().max(500).optional(),
-      totalQuantity: z.number().int().min(1),
-      priceGel: z.number().min(0).optional(),
-      maxAdmissionsPerPass: z.number().int().min(1).max(100).optional(),
-      allowReentry: z.boolean().optional(),
-      allowedGateIds: z.array(z.string()).optional(),
-      allowedZoneIds: z.array(z.string()).optional(),
-      templateId: z.string().nullable().optional(),
-      validFrom: z.string().nullable().optional(),
-      validUntil: z.string().nullable().optional()
+    const schema = z3.object({
+      name: z3.string().min(1).max(100),
+      color: z3.string().min(3).max(20).optional(),
+      description: z3.string().max(500).optional(),
+      totalQuantity: z3.number().int().min(1),
+      priceGel: z3.number().min(0).optional(),
+      maxAdmissionsPerPass: z3.number().int().min(1).max(100).optional(),
+      allowReentry: z3.boolean().optional(),
+      allowedGateIds: z3.array(z3.string()).optional(),
+      allowedZoneIds: z3.array(z3.string()).optional(),
+      templateId: z3.string().nullable().optional(),
+      validFrom: z3.string().nullable().optional(),
+      validUntil: z3.string().nullable().optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10D9\u10D0\u10E2\u10D4\u10D2\u10DD\u10E0\u10D8\u10D8\u10E1 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8", details: parsed.error.flatten() });
@@ -2498,18 +3877,18 @@ function createApiRouter(db) {
     res.status(201).json({ category: db.prepare("SELECT * FROM ticket_categories WHERE id = ?").get(id) });
   });
   router.patch("/events/:eventId/categories/:categoryId", requireAuth, createRequireEventPermission(db, "category:manage"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(1).max(100).optional(),
-      color: z.string().optional(),
-      description: z.string().optional(),
-      totalQuantity: z.number().int().min(1).optional(),
-      priceGel: z.number().min(0).optional(),
-      maxAdmissionsPerPass: z.number().int().min(1).max(100).optional(),
-      allowReentry: z.boolean().optional(),
-      allowedGateIds: z.array(z.string()).optional(),
-      allowedZoneIds: z.array(z.string()).optional(),
-      templateId: z.string().nullable().optional(),
-      isActive: z.boolean().optional()
+    const schema = z3.object({
+      name: z3.string().min(1).max(100).optional(),
+      color: z3.string().optional(),
+      description: z3.string().optional(),
+      totalQuantity: z3.number().int().min(1).optional(),
+      priceGel: z3.number().min(0).optional(),
+      maxAdmissionsPerPass: z3.number().int().min(1).max(100).optional(),
+      allowReentry: z3.boolean().optional(),
+      allowedGateIds: z3.array(z3.string()).optional(),
+      allowedZoneIds: z3.array(z3.string()).optional(),
+      templateId: z3.string().nullable().optional(),
+      isActive: z3.boolean().optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -2560,10 +3939,10 @@ function createApiRouter(db) {
     res.json({ guestLists: lists });
   });
   router.post("/events/:eventId/guest-lists", requireAuth, createRequireEventPermission(db, "guest:create"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(2).max(120),
-      description: z.string().max(400).optional(),
-      defaultCategoryId: z.string().nullable().optional()
+    const schema = z3.object({
+      name: z3.string().min(2).max(120),
+      description: z3.string().max(400).optional(),
+      defaultCategoryId: z3.string().nullable().optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10E1\u10D8\u10D8\u10E1 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -2645,18 +4024,18 @@ function createApiRouter(db) {
     });
   });
   router.post("/events/:eventId/guests", requireAuth, createRequireEventPermission(db, "guest:create"), (req, res) => {
-    const schema = z.object({
-      firstName: z.string().min(1).max(100),
-      lastName: z.string().max(100).optional(),
-      phone: z.string().max(40).optional(),
-      email: z.string().max(160).optional(),
-      company: z.string().max(160).optional(),
-      notes: z.string().max(500).optional(),
-      isVip: z.boolean().optional(),
-      guestListId: z.string().nullable().optional(),
-      categoryId: z.string().nullable().optional(),
-      allowedAttendees: z.number().int().min(1).max(50).optional(),
-      issueQrImmediately: z.boolean().optional()
+    const schema = z3.object({
+      firstName: z3.string().min(1).max(100),
+      lastName: z3.string().max(100).optional(),
+      phone: z3.string().max(40).optional(),
+      email: z3.string().max(160).optional(),
+      company: z3.string().max(160).optional(),
+      notes: z3.string().max(500).optional(),
+      isVip: z3.boolean().optional(),
+      guestListId: z3.string().nullable().optional(),
+      categoryId: z3.string().nullable().optional(),
+      allowedAttendees: z3.number().int().min(1).max(50).optional(),
+      issueQrImmediately: z3.boolean().optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10E1\u10E2\u10E3\u10DB\u10E0\u10D8\u10E1 \u10E1\u10D0\u10EE\u10D4\u10DA\u10D8 \u10D0\u10E3\u10EA\u10D8\u10DA\u10D4\u10D1\u10D4\u10DA\u10D8\u10D0" });
@@ -2770,16 +4149,16 @@ function createApiRouter(db) {
     }
   });
   router.patch("/events/:eventId/guests/:guestId", requireAuth, createRequireEventPermission(db, "guest:edit"), (req, res) => {
-    const schema = z.object({
-      firstName: z.string().min(1).optional(),
-      lastName: z.string().optional(),
-      phone: z.string().optional(),
-      email: z.string().optional(),
-      company: z.string().optional(),
-      notes: z.string().optional(),
-      isVip: z.boolean().optional(),
-      guestListId: z.string().optional(),
-      allowedAttendees: z.number().int().min(1).max(50).optional()
+    const schema = z3.object({
+      firstName: z3.string().min(1).optional(),
+      lastName: z3.string().optional(),
+      phone: z3.string().optional(),
+      email: z3.string().optional(),
+      company: z3.string().optional(),
+      notes: z3.string().optional(),
+      isVip: z3.boolean().optional(),
+      guestListId: z3.string().optional(),
+      allowedAttendees: z3.number().int().min(1).max(50).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -2843,7 +4222,7 @@ function createApiRouter(db) {
     res.json({ ok: true });
   });
   router.post("/events/:eventId/guests/bulk-delete", requireAuth, createRequireEventPermission(db, "guest:delete"), (req, res) => {
-    const schema = z.object({ guestIds: z.array(z.string()).min(1) });
+    const schema = z3.object({ guestIds: z3.array(z3.string()).min(1) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10D8\u10E0\u10E9\u10D8\u10D4\u10D7 \u10E1\u10E2\u10E3\u10DB\u10E0\u10D4\u10D1\u10D8" });
     const { eventId } = req.params;
@@ -2856,19 +4235,19 @@ function createApiRouter(db) {
     res.json({ ok: true, deletedCount: parsed.data.guestIds.length });
   });
   router.post("/events/:eventId/guests/import", requireAuth, createRequireEventPermission(db, "guest:import"), (req, res) => {
-    const schema = z.object({
-      guestListId: z.string().nullable().optional(),
-      defaultCategoryId: z.string().nullable().optional(),
-      rows: z.array(
-        z.object({
-          firstName: z.string().min(1),
-          lastName: z.string().optional(),
-          phone: z.string().optional(),
-          email: z.string().optional(),
-          company: z.string().optional(),
-          notes: z.string().optional(),
-          isVip: z.boolean().optional(),
-          allowedAttendees: z.number().int().min(1).max(50).optional()
+    const schema = z3.object({
+      guestListId: z3.string().nullable().optional(),
+      defaultCategoryId: z3.string().nullable().optional(),
+      rows: z3.array(
+        z3.object({
+          firstName: z3.string().min(1),
+          lastName: z3.string().optional(),
+          phone: z3.string().optional(),
+          email: z3.string().optional(),
+          company: z3.string().optional(),
+          notes: z3.string().optional(),
+          isVip: z3.boolean().optional(),
+          allowedAttendees: z3.number().int().min(1).max(50).optional()
         })
       ).min(1).max(5e3)
     });
@@ -2949,15 +4328,15 @@ function createApiRouter(db) {
     res.json({ passes });
   });
   router.post("/events/:eventId/passes/batch", requireAuth, createRequireEventPermission(db, "pass:issue"), (req, res) => {
-    const schema = z.object({
-      categoryId: z.string(),
-      quantity: z.number().int().min(1).max(2e3),
-      allowedAdmissionsPerPass: z.number().int().min(1).max(50).default(1),
-      passType: z.enum(["unnamed_ticket", "named_invitation", "group_invitation", "staff_pass"]).default("unnamed_ticket"),
-      templateId: z.string().nullable().optional(),
-      batchName: z.string().min(1).max(120).optional(),
-      guestIds: z.array(z.string()).optional(),
-      notes: z.string().max(400).optional()
+    const schema = z3.object({
+      categoryId: z3.string(),
+      quantity: z3.number().int().min(1).max(2e3),
+      allowedAdmissionsPerPass: z3.number().int().min(1).max(50).default(1),
+      passType: z3.enum(["unnamed_ticket", "named_invitation", "group_invitation", "staff_pass"]).default("unnamed_ticket"),
+      templateId: z3.string().nullable().optional(),
+      batchName: z3.string().min(1).max(120).optional(),
+      guestIds: z3.array(z3.string()).optional(),
+      notes: z3.string().max(400).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10D1\u10D8\u10DA\u10D4\u10D7\u10D4\u10D1\u10D8\u10E1 \u10DE\u10D0\u10E0\u10E2\u10D8\u10D8\u10E1 \u10DE\u10D0\u10E0\u10D0\u10DB\u10D4\u10E2\u10E0\u10D4\u10D1\u10D8" });
@@ -2983,16 +4362,16 @@ function createApiRouter(db) {
     }
   });
   router.post("/events/:eventId/passes/issue-bundle", requireAuth, createRequireEventPermission(db, "pass:issue"), async (req, res) => {
-    const schema = z.object({
-      categoryId: z.string().min(1),
-      recipientName: z.string().max(160).optional(),
-      recipientPhone: z.string().max(60).optional(),
-      guestListId: z.string().nullable().optional(),
-      quantity: z.number().int().min(1).max(100),
-      issueMode: z.enum(["individual", "group"]).default("individual"),
-      templateId: z.string().nullable().optional(),
-      isVip: z.boolean().optional(),
-      notes: z.string().max(400).optional()
+    const schema = z3.object({
+      categoryId: z3.string().min(1),
+      recipientName: z3.string().max(160).optional(),
+      recipientPhone: z3.string().max(60).optional(),
+      guestListId: z3.string().nullable().optional(),
+      quantity: z3.number().int().min(1).max(100),
+      issueMode: z3.enum(["individual", "group"]).default("individual"),
+      templateId: z3.string().nullable().optional(),
+      isVip: z3.boolean().optional(),
+      notes: z3.string().max(400).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10D1\u10D8\u10DA\u10D4\u10D7\u10D4\u10D1\u10D8\u10E1 \u10DE\u10D0\u10E0\u10D0\u10DB\u10D4\u10E2\u10E0\u10D4\u10D1\u10D8" });
@@ -3087,7 +4466,7 @@ function createApiRouter(db) {
         if (!passRow) continue;
         const rawToken = getAuthorizedPassQrToken(db, created.id, eventId);
         if (!rawToken) continue;
-        const qrDataUrl = await QRCode.toDataURL(rawToken, {
+        const qrDataUrl = await QRCode2.toDataURL(rawToken, {
           errorCorrectionLevel: "H",
           margin: 2,
           width: 440
@@ -3138,7 +4517,7 @@ function createApiRouter(db) {
     }
   });
   router.post("/events/:eventId/passes/:passId/assign-guest", requireAuth, createRequireEventPermission(db, "pass:issue"), (req, res) => {
-    const schema = z.object({ guestId: z.string() });
+    const schema = z3.object({ guestId: z3.string() });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10DB\u10D8\u10E3\u10D7\u10D8\u10D7\u10D4\u10D7 \u10E1\u10E2\u10E3\u10DB\u10D0\u10E0\u10D8" });
     const { eventId, passId } = req.params;
@@ -3156,7 +4535,7 @@ function createApiRouter(db) {
     res.json({ ok: true });
   });
   router.post("/events/:eventId/passes/:passId/zone-exception", requireAuth, createRequireEventPermission(db, "access:manage"), (req, res) => {
-    const schema = z.object({ zoneId: z.string(), allowed: z.boolean() });
+    const schema = z3.object({ zoneId: z3.string(), allowed: z3.boolean() });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10D6\u10DD\u10DC\u10D8\u10E1 \u10DE\u10D0\u10E0\u10D0\u10DB\u10D4\u10E2\u10E0\u10D8" });
     db.prepare(`
@@ -3179,7 +4558,7 @@ function createApiRouter(db) {
     if (!pass) return res.status(404).json({ error: "\u10D1\u10D8\u10DA\u10D4\u10D7\u10D8 \u10D5\u10D4\u10E0 \u10DB\u10DD\u10D8\u10EB\u10D4\u10D1\u10DC\u10D0" });
     const rawToken = getAuthorizedPassQrToken(db, passId, eventId);
     if (!rawToken) return res.status(404).json({ error: "\u10D0\u10E5\u10E2\u10D8\u10E3\u10E0\u10D8 QR \u10D9\u10DD\u10D3\u10D8 \u10D5\u10D4\u10E0 \u10DB\u10DD\u10D8\u10EB\u10D4\u10D1\u10DC\u10D0" });
-    const dataUrl = await QRCode.toDataURL(rawToken, {
+    const dataUrl = await QRCode2.toDataURL(rawToken, {
       errorCorrectionLevel: "H",
       margin: 2,
       width: 512,
@@ -3192,7 +4571,7 @@ function createApiRouter(db) {
     });
   });
   router.post("/events/:eventId/passes/bulk-qr", requireAuth, createRequireEventPermission(db, "pass:issue"), async (req, res) => {
-    const schema = z.object({ passIds: z.array(z.string()).min(1).max(300) });
+    const schema = z3.object({ passIds: z3.array(z3.string()).min(1).max(300) });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10D8\u10E0\u10E9\u10D8\u10D4\u10D7 \u10D1\u10D8\u10DA\u10D4\u10D7\u10D4\u10D1\u10D8" });
     const { eventId } = req.params;
@@ -3209,7 +4588,7 @@ function createApiRouter(db) {
       if (!pass) continue;
       const rawToken = getAuthorizedPassQrToken(db, passId, eventId);
       if (!rawToken) continue;
-      const qrDataUrl = await QRCode.toDataURL(rawToken, { errorCorrectionLevel: "H", margin: 2, width: 420 });
+      const qrDataUrl = await QRCode2.toDataURL(rawToken, { errorCorrectionLevel: "H", margin: 2, width: 420 });
       items.push({ pass, qrDataUrl });
     }
     res.json({ items });
@@ -3243,31 +4622,31 @@ function createApiRouter(db) {
     }));
     res.status(201).json({ templates: withElements });
   });
-  const elementSchema = z.object({
-    id: z.string().optional(),
-    elementType: z.enum(["qr", "placeholder", "text"]),
-    placeholderKey: z.string().max(64).optional(),
-    textContent: z.string().max(300).optional(),
-    x: z.number(),
-    y: z.number(),
-    width: z.number().min(20),
-    height: z.number().min(20),
-    fontFamily: z.string().optional(),
-    fontSize: z.number().int().min(8).max(140).optional(),
-    fontWeight: z.string().optional(),
-    color: z.string().optional(),
-    align: z.enum(["left", "center", "right"]).optional(),
-    zIndex: z.number().int().optional()
+  const elementSchema = z3.object({
+    id: z3.string().optional(),
+    elementType: z3.enum(["qr", "placeholder", "text"]),
+    placeholderKey: z3.string().max(64).optional(),
+    textContent: z3.string().max(300).optional(),
+    x: z3.number(),
+    y: z3.number(),
+    width: z3.number().min(20),
+    height: z3.number().min(20),
+    fontFamily: z3.string().optional(),
+    fontSize: z3.number().int().min(8).max(140).optional(),
+    fontWeight: z3.string().optional(),
+    color: z3.string().optional(),
+    align: z3.enum(["left", "center", "right"]).optional(),
+    zIndex: z3.number().int().optional()
   });
   router.post("/events/:eventId/templates", requireAuth, createRequireEventPermission(db, "template:manage"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(1).max(120),
-      orientation: z.enum(["portrait", "landscape"]).default("portrait"),
-      width: z.number().int().min(300).max(4e3).default(900),
-      height: z.number().int().min(300).max(4e3).default(1200),
-      backgroundUrl: z.string().max(5e6).optional(),
-      backgroundColor: z.string().optional(),
-      elements: z.array(elementSchema).default([])
+    const schema = z3.object({
+      name: z3.string().min(1).max(120),
+      orientation: z3.enum(["portrait", "landscape"]).default("portrait"),
+      width: z3.number().int().min(300).max(4e3).default(900),
+      height: z3.number().int().min(300).max(4e3).default(1200),
+      backgroundUrl: z3.string().max(5e6).optional(),
+      backgroundColor: z3.string().optional(),
+      elements: z3.array(elementSchema).default([])
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10E8\u10D0\u10D1\u10DA\u10DD\u10DC\u10D8\u10E1 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8 \u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8\u10D0" });
@@ -3321,14 +4700,14 @@ function createApiRouter(db) {
     res.status(201).json({ template: { ...created, elements } });
   });
   router.patch("/events/:eventId/templates/:templateId", requireAuth, createRequireEventPermission(db, "template:manage"), (req, res) => {
-    const schema = z.object({
-      name: z.string().min(1).max(120).optional(),
-      orientation: z.enum(["portrait", "landscape"]).optional(),
-      width: z.number().int().min(300).max(4e3).optional(),
-      height: z.number().int().min(300).max(4e3).optional(),
-      backgroundUrl: z.string().max(5e6).optional(),
-      backgroundColor: z.string().optional(),
-      elements: z.array(elementSchema).optional()
+    const schema = z3.object({
+      name: z3.string().min(1).max(120).optional(),
+      orientation: z3.enum(["portrait", "landscape"]).optional(),
+      width: z3.number().int().min(300).max(4e3).optional(),
+      height: z3.number().int().min(300).max(4e3).optional(),
+      backgroundUrl: z3.string().max(5e6).optional(),
+      backgroundColor: z3.string().optional(),
+      elements: z3.array(elementSchema).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10E8\u10D0\u10D1\u10DA\u10DD\u10DC\u10D8\u10E1 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8 \u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8\u10D0" });
@@ -3427,10 +4806,10 @@ function createApiRouter(db) {
     res.status(201).json({ templateId: newId });
   });
   router.post("/events/:eventId/invitation-artifacts", requireAuth, createRequireEventPermission(db, "pass:issue"), (req, res) => {
-    const schema = z.object({
-      passIds: z.array(z.string()).min(1),
-      templateId: z.string().nullable().optional(),
-      format: z.enum(["png", "pdf", "zip"])
+    const schema = z3.object({
+      passIds: z3.array(z3.string()).min(1),
+      templateId: z3.string().nullable().optional(),
+      format: z3.enum(["png", "pdf", "zip"])
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -3446,11 +4825,11 @@ function createApiRouter(db) {
     const isZone = Boolean(req.body?.isZoneCheckpoint);
     return createRequireEventPermission(db, isZone ? "checkin:zone_scan" : "checkin:scan")(req, res, next);
   }, (req, res) => {
-    const schema = z.object({
-      code: z.string().min(1),
-      gateId: z.string().nullable().optional(),
-      zoneId: z.string().nullable().optional(),
-      isZoneCheckpoint: z.boolean().optional()
+    const schema = z3.object({
+      code: z3.string().min(1),
+      gateId: z3.string().nullable().optional(),
+      zoneId: z3.string().nullable().optional(),
+      isZoneCheckpoint: z3.boolean().optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D9\u10DD\u10D3\u10D8 \u10EA\u10D0\u10E0\u10D8\u10D4\u10DA\u10D8\u10D0" });
@@ -3468,17 +4847,17 @@ function createApiRouter(db) {
     const isZone = Boolean(req.body?.isZoneCheckpoint);
     return createRequireEventPermission(db, isZone ? "checkin:zone_scan" : "checkin:scan")(req, res, next);
   }, (req, res) => {
-    const schema = z.object({
-      passId: z.string().min(1),
-      gateId: z.string().nullable().optional(),
-      zoneId: z.string().nullable().optional(),
-      method: z.enum(["qr", "manual"]).default("qr"),
-      peopleCount: z.number().int().min(1).max(50).default(1),
-      idempotencyKey: z.string().min(4).max(120),
-      isZoneCheckpoint: z.boolean().optional(),
-      isReentry: z.boolean().optional(),
-      zoneDirection: z.enum(["entry", "exit"]).optional(),
-      notes: z.string().max(400).optional()
+    const schema = z3.object({
+      passId: z3.string().min(1),
+      gateId: z3.string().nullable().optional(),
+      zoneId: z3.string().nullable().optional(),
+      method: z3.enum(["qr", "manual"]).default("qr"),
+      peopleCount: z3.number().int().min(1).max(50).default(1),
+      idempotencyKey: z3.string().min(4).max(120),
+      isZoneCheckpoint: z3.boolean().optional(),
+      isReentry: z3.boolean().optional(),
+      zoneDirection: z3.enum(["entry", "exit"]).optional(),
+      notes: z3.string().max(400).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10E8\u10D4\u10E1\u10D5\u10DA\u10D8\u10E1 \u10DB\u10DD\u10D7\u10EE\u10DD\u10D5\u10DC\u10D0" });
@@ -3505,13 +4884,13 @@ function createApiRouter(db) {
     }
   });
   router.post("/events/:eventId/checkin/manual-guest", requireAuth, createRequireEventPermission(db, "checkin:manual"), (req, res) => {
-    const schema = z.object({
-      guestId: z.string().min(1),
-      gateId: z.string().nullable().optional(),
-      zoneId: z.string().nullable().optional(),
-      peopleCount: z.number().int().min(1).max(50).default(1),
-      idempotencyKey: z.string().min(4).max(120),
-      notes: z.string().max(400).optional()
+    const schema = z3.object({
+      guestId: z3.string().min(1),
+      gateId: z3.string().nullable().optional(),
+      zoneId: z3.string().nullable().optional(),
+      peopleCount: z3.number().int().min(1).max(50).default(1),
+      idempotencyKey: z3.string().min(4).max(120),
+      notes: z3.string().max(400).optional()
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10D0\u10E0\u10D0\u10E1\u10EC\u10DD\u10E0\u10D8 \u10DB\u10DD\u10DC\u10D0\u10EA\u10D4\u10DB\u10D4\u10D1\u10D8" });
@@ -3534,9 +4913,9 @@ function createApiRouter(db) {
     }
   });
   router.post("/events/:eventId/checkin/reverse", requireAuth, createRequireEventPermission(db, "checkin:reverse"), (req, res) => {
-    const schema = z.object({
-      transactionId: z.string().min(1),
-      reason: z.string().min(2).max(300)
+    const schema = z3.object({
+      transactionId: z3.string().min(1),
+      reason: z3.string().min(2).max(300)
     });
     const parsed = schema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ error: "\u10DB\u10D8\u10E3\u10D7\u10D8\u10D7\u10D4\u10D7 \u10D2\u10D0\u10E3\u10E5\u10DB\u10D4\u10D1\u10D8\u10E1 \u10DB\u10D8\u10D6\u10D4\u10D6\u10D8" });
@@ -3634,6 +5013,9 @@ function createApiRouter(db) {
       `).all(eventId);
     res.json({ stats, unusedInvitations, guestListAttendance });
   });
+  registerPublicInviteRoutes(router, db);
+  registerAdminInviteRoutes(router, db, requireAuth, (eventId) => broadcastEventUpdate(db, eventId));
+  registerWorkspaceRoutes(router, db, requireAuth, (eventId) => broadcastEventUpdate(db, eventId));
   return router;
 }
 

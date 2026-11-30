@@ -56,6 +56,8 @@ Built with React, TypeScript, Tailwind CSS, Express, and persistent SQLite (`nod
    - `SESSION_SECRET` (random 32+ char secret in production)
    - `QR_ENCRYPTION_KEY` (32-byte key/secret for AES-256-GCM + HMAC-SHA256 pass tokens)
    - `ENABLE_DEMO_SEED` (`true` in development/preview, set to `false` in production)
+   - `GEMINI_API_KEY` (optional Google AI Studio key; enables the AI Event Planner)
+   - `GEMINI_MODEL` (optional, defaults to `gemini-flash-latest`)
 
 3. Start the full-stack development server (Express API + Vite frontend on port `3000`):
    ```bash
@@ -75,6 +77,35 @@ Built with React, TypeScript, Tailwind CSS, Express, and persistent SQLite (`nod
 
 ---
 
+## Event Workspace (how to use)
+
+1. **Events → New event** — name, venue, date, capacity. Categories, guest lists and designs are created automatically.
+2. **Open the event.** Everything for that event is on its top panel — no need to go back to the left menu:
+   - **Overview** — how many tickets, invitations, VIP, backstage, guest-list and link invites. Click a number to change it.
+   - **Guest list** — one "full name" field per guest, import/export Excel.
+   - **Tickets** — generate tickets/invitations on a design (PNG, PDF, ZIP).
+   - **Invite link** — one shared registration link (see below).
+   - **Design**, **Report** (who came in, what was scanned, no-shows, Excel/PDF), **Setup** (ticket types, VIP zones, gates).
+3. **Scanner** (left menu) — one scanner for every event. Each QR/ticket number identifies its own event; staff only need check-in rights on it.
+
+## Public Invitation Registration
+
+One link per event (`/invite/<token>`). A guest enters first name, last name, phone and quantity, confirms the phone with an SMS code and receives that many personal QR invitations rendered on the chosen design (PNG each, or all in one PDF).
+
+Rules enforced on the server:
+
+- One registration per phone per event — `UNIQUE(event_id, phone_normalized)`; phones are normalised to E.164 (`599123456`, `+995 599 12 34 56` → `+995599123456`).
+- A returning number sees the same invitations (no new QR codes, no extra quantity) — only after OTP verification.
+- Capacity = Active + Used invitations; revoked ones free their seat but stay in history. Issuing runs in a `BEGIN IMMEDIATE` transaction so the limit can never be exceeded, even with concurrent requests.
+- Admins can pre-assign invitations to a phone, add more (above the per-phone limit, never above the total), set/reduce the total, revoke one or all, re-activate an unused one, block a guest, edit details, and see the audit history.
+- Pause / close stops new registrations; registered guests still open their invitations. "New link" replaces the URL without touching issued invitations.
+- QR codes carry only a random signed token (no phone or name). Scans are validated server-side and marked used atomically.
+- Rate limits per IP, phone and event; honeypot field against bots. OTP codes are stored only as HMAC hashes, 5 attempts, 5-minute expiry.
+
+SMS: set `SMS_PROVIDER` (`test`, `twilio`, `smsoffice`) — see `.env.example`. In `test` mode no SMS is sent; the code is logged and, outside production, shown on the page.
+
+Data model: `migrations/003_public_invites.sql` (+ columns added in `src/server/db.ts`). Invitations are ordinary `passes` linked to `invitation_registrations`, so designs, scanner, reports and revocation work unchanged. Code: `src/server/services/publicInviteService.ts`, `src/server/inviteRoutes.ts`, `src/server/workspaceRoutes.ts` (universal scanner + summary), `src/pages/PublicInvitePage.tsx`, `src/components/workspace/*`. Tests: `tests/publicInvites.test.ts` covers the 15 business scenarios.
+
 ## Development Demo Accounts
 
 When `NODE_ENV !== "production"` and `ENABLE_DEMO_SEED !== "false"`, the database seeds **Tbilisi Live Productions**, **SUMMER FESTIVAL 2027**, **TBILISI TECH SUMMIT 2027**, sample gates/zones, invitation templates, and sample Georgian/English guests.
@@ -91,6 +122,16 @@ Password for all seeded demo accounts: `EventFlow2027!`
 - **Analyst (Read-Only)**: `analyst@eventflow.ge`
 
 Quick-login helper buttons on the login screen are automatically hidden when `NODE_ENV=production` or `ENABLE_DEMO_SEED=false`.
+
+## Google AI Studio
+
+The event creation flow includes an optional AI Event Planner. It turns a short brief into a reviewable event draft (name, description, venue, capacity, expected attendance, VIP choice, and initial ticket allocation).
+
+1. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey).
+2. Add it to the server or deployment environment as `GEMINI_API_KEY`.
+3. Restart the application. The connection state appears under **Settings → Google AI Studio**.
+
+The key is read only by the Express server. It is never exposed in the frontend bundle or returned by the status endpoint. EventFlow remains fully functional when no AI key is configured; only AI drafting is disabled.
 
 ---
 

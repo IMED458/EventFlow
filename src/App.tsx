@@ -1,21 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { AppProvider, useApp } from './contexts/AppContext';
-import { AppShell, PageId } from './components/AppShell';
+import { AppShell, EVENT_PAGES, PageId } from './components/AppShell';
 import { LoginPage } from './pages/LoginPage';
-import { MainDashboardPage } from './pages/MainDashboardPage';
-import { EventsPage } from './pages/EventsPage';
-import { EventDashboardPage } from './pages/EventDashboardPage';
-import { GuestListPage } from './pages/GuestListPage';
-import { TicketCategoriesPage } from './pages/TicketCategoriesPage';
-import { TicketGenerationPage } from './pages/TicketGenerationPage';
-import { InvitationStudioPage } from './pages/InvitationStudioPage';
-import { InvitationGalleryPage } from './pages/InvitationGalleryPage';
-import { DoorCheckinPage } from './pages/DoorCheckinPage';
-import { AccessControlPage } from './pages/AccessControlPage';
-import { StaffPage } from './pages/StaffPage';
-import { LogsPage } from './pages/LogsPage';
-import { ReportsPage } from './pages/ReportsPage';
-import { SettingsPage } from './pages/SettingsPage';
+
+const MainDashboardPage = lazy(() => import('./pages/MainDashboardPage').then((module) => ({ default: module.MainDashboardPage })));
+const EventsPage = lazy(() => import('./pages/EventsPage').then((module) => ({ default: module.EventsPage })));
+const DoorCheckinPage = lazy(() => import('./pages/DoorCheckinPage').then((module) => ({ default: module.DoorCheckinPage })));
+const EventWorkspacePage = lazy(() => import('./pages/EventWorkspacePage').then((module) => ({ default: module.EventWorkspacePage })));
+const PublicInvitePage = lazy(() => import('./pages/PublicInvitePage').then((module) => ({ default: module.PublicInvitePage })));
+const StaffPage = lazy(() => import('./pages/StaffPage').then((module) => ({ default: module.StaffPage })));
+const LogsPage = lazy(() => import('./pages/LogsPage').then((module) => ({ default: module.LogsPage })));
+const SettingsPage = lazy(() => import('./pages/SettingsPage').then((module) => ({ default: module.SettingsPage })));
 
 function AppRouter() {
   const { user, authLoading, t } = useApp();
@@ -47,25 +42,29 @@ function AppRouter() {
 
   return (
     <AppShell activePage={page} onNavigate={setPage}>
-      {page === 'dashboard' && <MainDashboardPage onNavigate={setPage} />}
-      {page === 'events' && <EventsPage onNavigate={setPage} />}
-      {page === 'event-dashboard' && <EventDashboardPage onNavigate={setPage} />}
-      {page === 'guests' && <GuestListPage />}
-      {page === 'categories' && <TicketCategoriesPage />}
-      {page === 'tickets' && <TicketGenerationPage />}
-      {page === 'studio' && <InvitationStudioPage />}
-      {page === 'gallery' && <InvitationGalleryPage />}
-      {page === 'checkin' && <DoorCheckinPage />}
-      {page === 'access' && <AccessControlPage />}
-      {page === 'staff' && <StaffPage />}
-      {page === 'logs' && <LogsPage />}
-      {page === 'reports' && <ReportsPage />}
-      {page === 'settings' && <SettingsPage />}
+      <Suspense fallback={<div className="surface-card grid min-h-64 place-items-center p-8 text-sm text-slate-500">{t.common.loading}</div>}>
+        {page === 'dashboard' && <MainDashboardPage onNavigate={setPage} />}
+        {page === 'events' && <EventsPage onNavigate={setPage} />}
+        {EVENT_PAGES.includes(page) && <EventWorkspacePage page={page} onNavigate={setPage} />}
+        {page === 'checkin' && <DoorCheckinPage />}
+        {page === 'staff' && <StaffPage />}
+        {page === 'logs' && <LogsPage />}
+        {page === 'settings' && <SettingsPage />}
+      </Suspense>
     </AppShell>
   );
 }
 
 export default function App() {
+  // Guests open the shared registration link without any account.
+  const inviteMatch = typeof window !== 'undefined' ? window.location.pathname.match(/^\/invite\/([A-Za-z0-9_-]{6,64})\/?$/) : null;
+  if (inviteMatch) {
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-stone-50" />}>
+        <PublicInvitePage token={inviteMatch[1]} />
+      </Suspense>
+    );
+  }
   return (
     <AppProvider>
       <AppRouter />

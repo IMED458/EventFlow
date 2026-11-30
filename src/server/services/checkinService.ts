@@ -48,9 +48,9 @@ function statusMessages(status: ScanStatusCode): { ka: string; en: string } {
     case 'PARTIALLY_USED':
       return { ka: 'ნაწილობრივ გამოყენებული ჯგუფური ბილეთი', en: 'Partially used group pass' };
     case 'ALREADY_USED':
-      return { ka: 'ბილეთი უკვე გამოყენებულია', en: 'Ticket already used' };
+      return { ka: 'ეს ბილეთი / მოსაწვევი უკვე გამოყენებულია', en: 'This invitation has already been used.' };
     case 'REVOKED':
-      return { ka: 'ბილეთი გაუქმებულია', en: 'Ticket has been revoked' };
+      return { ka: 'გაუქმებულია ორგანიზატორის მიერ', en: 'This invitation has been cancelled by the organizer.' };
     case 'WRONG_EVENT':
       return { ka: 'ეს ბილეთი ეკუთვნის სხვა ღონისძიებას', en: 'This ticket belongs to another event' };
     case 'WRONG_ZONE':
@@ -263,10 +263,12 @@ export function verifyQrForEvent(db: DatabaseSync, input: VerifyScanInput): Veri
 export class CheckinError extends Error {
   statusCode: number;
   code: string;
-  constructor(statusCode: number, code: string, message: string) {
+  details?: Record<string, unknown>;
+  constructor(statusCode: number, code: string, message: string, details?: Record<string, unknown>) {
     super(message);
     this.statusCode = statusCode;
     this.code = code;
+    this.details = details;
   }
 }
 

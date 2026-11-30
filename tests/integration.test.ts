@@ -57,6 +57,14 @@ test('Scenarios A-L end-to-end backend workflows', async () => {
   assert.equal(adminLogin.status, 200);
   const adminToken = adminLogin.data.token;
 
+  // Google AI Studio status never exposes the secret and gracefully supports
+  // deployments where the optional AI key is not configured yet.
+  const aiStatus = await api('/ai/status', { token: adminToken });
+  assert.equal(aiStatus.status, 200);
+  assert.equal(typeof aiStatus.data.configured, 'boolean');
+  assert.equal(aiStatus.data.provider, 'Google AI Studio');
+  assert.equal('apiKey' in aiStatus.data, false);
+
   const doorLogin = await api('/auth/login', {
     method: 'POST',
     body: { email: 'scanner@eventflow.ge', password: 'EventFlow2027!' },
@@ -419,4 +427,3 @@ test('Event auto-bootstrap (hasVip true/false) and N-ticket recipient bundle gen
   assert.equal(verifyTicket.status, 200);
   assert.equal(verifyTicket.data.status, 'VALID');
 });
-
