@@ -271,3 +271,47 @@ test('invites batch without limit + one-step scanner (auto-confirm, fast repeat,
   assert.equal((await call('POST', '/checkin/scan', { code: 'EF2.not-a-real-code-000000' })).status, 'INVALID');
   await logout();
 });
+
+test('event cover, full user editing / deletion, delete all tickets', async () => {
+  await loginAs(ADMIN);
+  // cover is saved per event
+  const cover = 'data:image/jpeg;base64,' + 'A'.repeat(2000);
+  await call('PATCH', `/events/${eventId}`, { coverImageUrl: cover });
+  assert.equal((await call('GET', `/events/${eventId}`)).event.cover_image_url, cover);
+
+  // edit name, phone, role
+  const staff = await call('GET', '/staff');
+  const door = staff.staff.find((m: any) => m.email === DOOR.email);
+  await call('PATCH', `/staff/${door.id}`, { fullName: 'Door Edited', phone: '+995 555 11 22 33', roleCode: 'door_supervisor' });
+  const after = (await call('GET', '/staff')).staff.find((m: any) => m.id === door.id);
+  assert.equal(after.full_name, 'Door Edited');
+  assert.equal(after.role_code, 'door_supervisor');
+  assert.equal((await call('POST', `/staff/${door.id}/reset-password`)).ok, true);
+  // cannot delete yourself
+  const me = (await call('GET', '/auth/me')).user;
+  await expectError(call('DELETE', `/staff/${me.id}`), 'VALIDATION');
+
+  // delete → that person can no longer sign in
+  await call('DELETE', `/staff/${door.id}`);
+  assert.equal((await call('GET', '/staff')).staff.some((m: any) => m.id === door.id), false);
+  await logout();
+  await expectError(loginAs(DOOR), 'NO_ACCESS');
+  // the same e-mail can be added again later
+  await loginAs(ADMIN);
+  const again = await call('POST', '/staff/invite', { email: DOOR.email, password: 'whatever-123', fullName: 'Door Back', roleCode: 'door_staff', eventId });
+  assert.equal(again.restored, true);
+  await logout();
+  assert.equal((await loginAs(DOOR)).user.fullName, 'Door Back');
+
+  // delete all tickets of the event
+  await loginAs(ADMIN);
+  const before = await call('GET', `/events/${eventId}/passes?ids=active`);
+  assert.ok(before.ids.length > 0);
+  const del = await call('POST', `/events/${eventId}/passes/delete-all`, {});
+  assert.ok(del.deleted >= before.ids.length);
+  assert.equal((await call('GET', `/events/${eventId}/passes?ids=active`)).ids.length, 0);
+  const summary = await call('GET', `/events/${eventId}/summary`);
+  assert.equal(summary.stats.totalPeopleAdmitted, 0);
+  assert.equal(summary.invites.allocated, 0);
+  await logout();
+});

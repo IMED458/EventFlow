@@ -1,6 +1,6 @@
 import { where } from 'firebase/firestore';
 import { RoleCode } from '../../lib/domain';
-import { changeOwnPassword, createStaffAccount, invalidateSession, requirePerm, requireUser } from '../session';
+import { changeOwnPassword, createStaffAccount, invalidateSession, requirePerm, requireUser, sendReset } from '../session';
 import { C, Row, auditOp, byEvent, commitInChunks, getMany, getRow, listRows, ref } from '../store';
 import { ApiError, nowIso } from '../util';
 import { assertEventAccess } from './events';
@@ -92,7 +92,16 @@ export async function inviteStaff(body: Row) {
   const roleCode = String(body.roleCode) as RoleCode;
   if (!ROLE_NAMES[roleCode] || roleCode === 'super_admin') throw new ApiError(400, 'VALIDATION', 'არასწორი როლი');
 
-  const uid = await createStaffAccount(email, String(body.password));
+  let uid: string;
+  let restored = false;
+  const tomb = await getRow('deletedMembers', email);
+  if (tomb?.uid) {
+    // the login still exists in Firebase Auth: give it access again; the person sets a password via e-mail
+    uid = String(tomb.uid);
+    restored = true;
+  } else {
+    uid = await createStaffAccount(email, String(body.password));
+  }
   const ops = [
     (b: import('firebase/firestore').WriteBatch) => b.set(ref(C.members, uid), {
       email,
@@ -120,8 +129,10 @@ export async function inviteStaff(body: Row) {
     }));
   }
   ops.push(auditOp({ orgId: u.organizationId, eventId: body.eventId ?? null, actorId: u.id, action: 'STAFF_INVITED', targetType: 'user', targetId: uid, after: { email, roleCode } }));
+  if (restored) ops.push((b) => b.delete(ref('deletedMembers', email)));
   await commitInChunks(ops);
-  return { id: uid };
+  if (restored) await sendReset(email);
+  return { id: uid, restored };
 }
 
 export async function patchStaff(userId: string, body: Row) {
@@ -130,6 +141,13 @@ export async function patchStaff(userId: string, body: Row) {
   if (!m || m.org_id !== u.organizationId) throw new ApiError(404, 'NOT_FOUND', 'თანამშრომელი ვერ მოიძებნა');
   if (userId === u.id && body.isActive === false) throw new ApiError(400, 'VALIDATION', 'საკუთარი ანგარიშის გათიშვა არ შეიძლება');
   const update: Row = { updated_at: nowIso() };
+  if (typeof body.fullName === 'string') {
+    if (body.fullName.trim().length < 2) throw new ApiError(400, 'VALIDATION', 'სახელი ძალიან მოკლეა');
+    update.full_name = body.fullName.trim();
+  }
+  if (typeof body.phone === 'string') update.phone = body.phone.trim();
+  if (body.roleCode === 'super_admin' && u.orgRoleCode !== 'super_admin') throw new ApiError(403, 'FORBIDDEN', 'სუპერ ადმინს მხოლოდ სუპერ ადმინი ნიშნავს');
+  if (userId === u.id && body.roleCode && body.roleCode !== m.role_code) throw new ApiError(400, 'VALIDATION', 'საკუთარი როლის შეცვლა არ შეიძლება');
   if (body.isActive !== undefined) update.is_active = Boolean(body.isActive);
   if (body.roleCode) update.role_code = String(body.roleCode);
   if (body.customGrants !== undefined) update.custom_grants = body.customGrants;
@@ -187,4 +205,36 @@ export async function listRoles() {
     permissions: [],
     rolePermissions: [],
   };
+}
+
+
+/** Sends Firebase's password-reset email to a staff member (setting another user's password needs a server). */
+export async function resetStaffPassword(userId: string) {
+  const u = await requirePerm('staff:manage');
+  const m = await getRow(C.members, userId);
+  if (!m || m.org_id !== u.organizationId) throw new ApiError(404, 'NOT_FOUND', 'თანამშრომელი ვერ მოიძებნა');
+  await sendReset(String(m.email));
+  await commitInChunks([auditOp({ orgId: u.organizationId, actorId: u.id, action: 'STAFF_PASSWORD_RESET_SENT', targetType: 'user', targetId: userId })]);
+  return { ok: true, email: m.email };
+}
+
+/**
+ * Removes a staff member: their access is gone immediately (no member record =
+ * no login into EventFlow). The Firebase Auth login itself can only be deleted
+ * from the Firebase Console; a tombstone lets the same e-mail be re-added later.
+ */
+export async function deleteStaff(userId: string) {
+  const u = await requirePerm('staff:manage');
+  if (userId === u.id) throw new ApiError(400, 'VALIDATION', 'საკუთარი ანგარიშის წაშლა არ შეიძლება');
+  const m = await getRow(C.members, userId);
+  if (!m || m.org_id !== u.organizationId) throw new ApiError(404, 'NOT_FOUND', 'თანამშრომელი ვერ მოიძებნა');
+  if (m.role_code === 'super_admin' && u.orgRoleCode !== 'super_admin') throw new ApiError(403, 'FORBIDDEN', 'სუპერ ადმინს მხოლოდ სუპერ ადმინი შლის');
+  const assignments = await listRows(C.eventStaff, where('user_id', '==', userId));
+  await commitInChunks([
+    ...assignments.map((a) => (b: import('firebase/firestore').WriteBatch) => b.delete(ref(C.eventStaff, a.id))),
+    (b) => b.set(ref('deletedMembers', String(m.email).toLowerCase()), { uid: userId, email: m.email, full_name: m.full_name, org_id: m.org_id, deleted_at: nowIso(), deleted_by: u.id }),
+    (b) => b.delete(ref(C.members, userId)),
+    auditOp({ orgId: u.organizationId, actorId: u.id, action: 'STAFF_DELETED', targetType: 'user', targetId: userId, before: { email: m.email, role: m.role_code } }),
+  ]);
+  return { ok: true };
 }

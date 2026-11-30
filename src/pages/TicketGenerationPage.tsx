@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Ban, CheckCircle2, Download, ImageDown, QrCode, RefreshCw, Sparkles, Ticket, UserPlus, X } from 'lucide-react';
+import { Ban, CheckCircle2, Download, ImageDown, QrCode, RefreshCw, Sparkles, Ticket, Trash2, UserPlus, X } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { InvitationTemplate } from '../lib/invitationRenderer';
 import { TicketDesignGenerator } from '../components/TicketDesignGenerator';
@@ -107,6 +107,23 @@ export const TicketGenerationPage: React.FC = () => {
       setDownloading(null);
     }
   };
+
+  const deleteAll = () =>
+    confirmAction({
+      title: lang === 'ka' ? 'ყველა ბილეთის წაშლა' : 'Delete all tickets',
+      message:
+        lang === 'ka'
+          ? 'წაიშლება ამ ღონისძიების ყველა ბილეთი და ინვაითი, მათი შესვლის ჩანაწერები და ლინკით რეგისტრაციები. წაშლილი QR კოდები აღარ იმუშავებს. ეს ქმედება შეუქცევადია.'
+          : 'All tickets and invitations of this event, their entry records and link registrations will be deleted. Their QR codes stop working. This cannot be undone.',
+      confirmLabel: lang === 'ka' ? 'ყველას წაშლა' : 'Delete all',
+      destructive: true,
+      onConfirm: async () => {
+        const res = await apiFetch<{ deleted: number }>(`/events/${selectedEventId}/passes/delete-all`, { method: 'POST', body: JSON.stringify({}) });
+        setLastBatch(null);
+        showToast(lang === 'ka' ? `წაიშალა ${res.deleted} ბილეთი` : `${res.deleted} tickets deleted`, 'success');
+        await Promise.all([load(), refreshEventContext()]);
+      },
+    });
 
   const downloadAllActive = async () => {
     const res = await apiFetch<{ ids: string[] }>(`/events/${selectedEventId}/passes?ids=active`);
@@ -296,15 +313,25 @@ export const TicketGenerationPage: React.FC = () => {
 
       {/* Issued Passes Table */}
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold">
             {lang === 'ka' ? 'გაცემული ბილეთები და QR საშვები' : 'Issued Passes & QR Credentials'} ({passes.length})
           </h3>
-          {can('pass:issue') && passes.length > 0 && (
+          {passes.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+          {can('pass:revoke') && (
+            <button type="button" onClick={deleteAll} className="btn-secondary min-h-9 px-3 text-xs text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40">
+              <Trash2 className="h-3.5 w-3.5" />
+              {lang === 'ka' ? 'ყველა ბილეთის წაშლა' : 'Delete all tickets'}
+            </button>
+          )}
+          {can('pass:issue') && (
             <button type="button" disabled={Boolean(downloading)} onClick={downloadAllActive} className="btn-secondary min-h-9 px-3 text-xs">
               <Download className="h-3.5 w-3.5" />
               {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : lang === 'ka' ? 'ყველა აქტიურის გადმოწერა (PNG)' : 'Download all active (PNG)'}
             </button>
+          )}
+          </div>
           )}
         </div>
         <div className="overflow-x-auto">

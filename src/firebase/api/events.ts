@@ -235,7 +235,11 @@ export async function patchEvent(eventId: string, body: Row) {
     estimated_attendees: body.estimatedAttendees,
     auto_admit_on_scan: body.autoAdmitOnScan === undefined ? undefined : body.autoAdmitOnScan ? 1 : 0,
     has_vip: body.hasVip === undefined ? undefined : body.hasVip ? 1 : 0,
+    cover_image_url: body.coverImageUrl,
   };
+  if (typeof body.coverImageUrl === 'string' && body.coverImageUrl.length > 900_000) {
+    throw new ApiError(413, 'TOO_LARGE', 'ქავერის სურათი ძალიან დიდია');
+  }
   const update: Row = { updated_at: nowIso() };
   for (const [k, v] of Object.entries(map)) if (v !== undefined) update[k] = v;
   const ops: Array<(b: WriteBatch) => void> = [(b) => b.update(ref(C.events, eventId), update)];

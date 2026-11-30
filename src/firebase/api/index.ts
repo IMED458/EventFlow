@@ -37,6 +37,8 @@ on('GET', '/roles', () => staff.listRoles());
 on('GET', '/staff', () => staff.listStaff());
 on('POST', '/staff/invite', (_m, b) => staff.inviteStaff(b));
 on('PATCH', '/staff/:id', (m, b) => staff.patchStaff(m[1], b));
+on('DELETE', '/staff/:id', (m) => staff.deleteStaff(m[1]));
+on('POST', '/staff/:id/reset-password', (m) => staff.resetStaffPassword(m[1]));
 on('GET', '/ai/status', async () => ({ configured: false, provider: 'Google AI Studio', model: '' }));
 on('POST', '/ai/event-draft', async () => {
   throw new ApiError(503, 'AI_NOT_CONFIGURED', 'AI ასისტენტი ამ ვერსიაში გამორთულია');
@@ -74,6 +76,7 @@ on('GET', '/events/:id/passes', (m, _b, p) => passes.listPasses(m[1], p));
 on('POST', '/events/:id/passes/batch', (m, b) => passes.issueBatch(m[1], b));
 on('POST', '/events/:id/passes/issue-bundle', (m, b) => passes.issueBundle(m[1], b));
 on('POST', '/events/:id/passes/bulk-qr', (m, b) => passes.bulkQr(m[1], b));
+on('POST', '/events/:id/passes/delete-all', (m, b) => passes.deleteAllPasses(m[1], b));
 on('POST', '/events/:id/passes/:pid/revoke', (m, b) => passes.revokePass(m[1], m[2], b));
 on('POST', '/events/:id/passes/:pid/reissue', (m) => passes.reissuePass(m[1], m[2]));
 on('POST', '/events/:id/passes/:pid/assign-guest', (m, b) => passes.assignGuest(m[1], m[2], b));

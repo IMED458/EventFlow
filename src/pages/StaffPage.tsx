@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Plus, ShieldCheck, UserCheck, UserX, X } from 'lucide-react';
+import { KeyRound, Pencil, Plus, ShieldCheck, Trash2, UserCheck, UserX, X } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 
 export const StaffPage: React.FC = () => {
-  const { selectedEventId, events, gates, zones, apiFetch, can, t, lang, showToast } = useApp();
+  const { selectedEventId, events, gates, zones, apiFetch, can, t, lang, showToast, confirmAction, user } = useApp();
+  const [editUser, setEditUser] = useState<Record<string, any> | null>(null);
+  const [editForm, setEditForm] = useState({ fullName: '', phone: '', roleCode: 'door_staff', isActive: true });
+  const [editBusy, setEditBusy] = useState(false);
   const [staff, setStaff] = useState<Array<Record<string, any>>>([]);
   const [assignments, setAssignments] = useState<Array<Record<string, any>>>([]);
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -89,6 +92,57 @@ export const StaffPage: React.FC = () => {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Error', 'error');
     }
+  };
+
+  const openEdit = (m: Record<string, any>) => {
+    setEditUser(m);
+    setEditForm({ fullName: m.full_name || '', phone: m.phone || '', roleCode: m.role_code, isActive: m.is_active === 1 });
+  };
+
+  const saveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editUser) return;
+    setEditBusy(true);
+    try {
+      await apiFetch(`/staff/${editUser.id}`, { method: 'PATCH', body: JSON.stringify(editForm) });
+      showToast(lang === 'ka' ? 'მონაცემები განახლდა' : 'Details updated', 'success');
+      setEditUser(null);
+      await load();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Error', 'error');
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
+  const sendPasswordReset = async () => {
+    if (!editUser) return;
+    try {
+      await apiFetch(`/staff/${editUser.id}/reset-password`, { method: 'POST' });
+      showToast(lang === 'ka' ? `პაროლის განახლების ბმული გაეგზავნა: ${editUser.email}` : `Password reset link sent to ${editUser.email}`, 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Error', 'error');
+    }
+  };
+
+  const deleteUser = () => {
+    if (!editUser) return;
+    const target = editUser;
+    confirmAction({
+      title: lang === 'ka' ? 'მომხმარებლის წაშლა' : 'Delete user',
+      message:
+        lang === 'ka'
+          ? `${target.full_name} (${target.email}) ვეღარ შევა სისტემაში და მოიხსნება ყველა ღონისძიებიდან.`
+          : `${target.full_name} (${target.email}) will no longer be able to sign in and is removed from all events.`,
+      confirmLabel: lang === 'ka' ? 'წაშლა' : 'Delete',
+      destructive: true,
+      onConfirm: async () => {
+        await apiFetch(`/staff/${target.id}`, { method: 'DELETE' });
+        setEditUser(null);
+        showToast(lang === 'ka' ? 'მომხმარებელი წაიშალა' : 'User deleted', 'success');
+        await load();
+      },
+    });
   };
 
   const handleSaveEventAssignment = async (e: React.FormEvent) => {
@@ -204,6 +258,14 @@ export const StaffPage: React.FC = () => {
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
+                            onClick={() => openEdit(m)}
+                            className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1 font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-900 dark:bg-indigo-950/40 dark:text-indigo-300"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>{lang === 'ka' ? 'რედაქტირება' : 'Edit'}</span>
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => {
                               setAssignModalUser(m);
                               setAssignForm({
@@ -311,6 +373,64 @@ export const StaffPage: React.FC = () => {
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setAssignModalUser(null)} className="rounded-lg border px-4 py-2 text-xs">{t.common.cancel}</button>
               <button type="submit" className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white">{t.common.save}</button>
+            </div>
+          </form>
+        </div>
+      )}
+      {editUser && (
+        <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-end justify-center bg-slate-950/60 sm:items-center sm:p-4" onClick={() => setEditUser(null)}>
+          <form onSubmit={saveEdit} onClick={(e) => e.stopPropagation()} className="w-full max-w-md space-y-4 rounded-t-2xl bg-white p-5 shadow-xl dark:bg-slate-900 sm:rounded-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="truncate text-base font-bold">{editUser.full_name}</h3>
+                <p className="truncate text-xs text-slate-500">{editUser.email}</p>
+              </div>
+              <button type="button" onClick={() => setEditUser(null)} aria-label="Close"><X className="h-5 w-5" /></button>
+            </div>
+            <label className="block text-xs">
+              <span className="mb-1 block font-medium">{lang === 'ka' ? 'სახელი და გვარი' : 'Full name'}</span>
+              <input required value={editForm.fullName} onChange={(e) => setEditForm({ ...editForm, fullName: e.target.value })} className="field" />
+            </label>
+            <label className="block text-xs">
+              <span className="mb-1 block font-medium">{lang === 'ka' ? 'ტელეფონი' : 'Phone'}</span>
+              <input type="tel" value={editForm.phone} onChange={(e) => setEditForm({ ...editForm, phone: e.target.value })} className="field" />
+            </label>
+            <label className="block text-xs">
+              <span className="mb-1 block font-medium">{lang === 'ka' ? 'როლი' : 'Role'}</span>
+              <select
+                value={editForm.roleCode}
+                disabled={editUser.id === user?.id}
+                onChange={(e) => setEditForm({ ...editForm, roleCode: e.target.value })}
+                className="field"
+              >
+                {(['super_admin', 'org_admin', 'event_manager', 'ticket_manager', 'door_supervisor', 'door_staff', 'vip_staff', 'analyst'] as const)
+                  .filter((rc) => rc !== 'super_admin' || user?.orgRoleCode === 'super_admin' || editForm.roleCode === 'super_admin')
+                  .map((rc) => (
+                    <option key={rc} value={rc}>{t.roles[rc]}</option>
+                  ))}
+              </select>
+            </label>
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={editForm.isActive} disabled={editUser.id === user?.id} onChange={(e) => setEditForm({ ...editForm, isActive: e.target.checked })} className="h-4 w-4 accent-indigo-600" />
+              {lang === 'ka' ? 'აქტიურია (შეუძლია სისტემაში შესვლა)' : 'Active (can sign in)'}
+            </label>
+            <button type="submit" disabled={editBusy} className="btn-primary w-full">{lang === 'ka' ? 'შენახვა' : 'Save'}</button>
+            <div className="space-y-2 border-t border-slate-100 pt-4 dark:border-slate-800">
+              <button type="button" onClick={sendPasswordReset} className="btn-secondary w-full">
+                <KeyRound className="h-4 w-4" />
+                {lang === 'ka' ? 'პაროლის განახლება (ბმული ელ. ფოსტაზე)' : 'Reset password (link by e-mail)'}
+              </button>
+              <p className="text-[11px] text-slate-500">
+                {lang === 'ka'
+                  ? 'თანამშრომელი ელ. ფოსტაზე მიიღებს ბმულს და თავად დააყენებს ახალ პაროლს.'
+                  : 'The person gets a link by e-mail and sets a new password themselves.'}
+              </p>
+              {editUser.id !== user?.id && (
+                <button type="button" onClick={deleteUser} className="btn-secondary w-full text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40">
+                  <Trash2 className="h-4 w-4" />
+                  {lang === 'ka' ? 'მომხმარებლის წაშლა' : 'Delete user'}
+                </button>
+              )}
             </div>
           </form>
         </div>

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Calendar, Edit2, LoaderCircle, MapPin, Plus, Search, Sparkles, Trash2, X } from 'lucide-react';
 import { useApp, EventSummary } from '../contexts/AppContext';
+import { compressImageFile } from '../lib/imageCompress';
 import { PageId } from '../components/AppShell';
 
 export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNavigate }) => {
@@ -13,6 +14,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
   const [aiBrief, setAiBrief] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
   const [aiAvailable, setAiAvailable] = useState<boolean | null>(null);
+  const [coverUploading, setCoverUploading] = useState(false);
 
   const [form, setForm] = useState({
     name: '',
@@ -30,6 +32,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
     vipQuantity: 150,
     generalPriceGel: 60,
     vipPriceGel: 180,
+    coverImageUrl: '',
   });
 
   const openCreate = () => {
@@ -50,6 +53,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
       vipQuantity: 150,
       generalPriceGel: 60,
       vipPriceGel: 180,
+      coverImageUrl: '',
     });
     setAiBrief('');
     setModalOpen(true);
@@ -73,6 +77,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
       vipQuantity: Math.round(ev.total_capacity * 0.15),
       generalPriceGel: 60,
       vipPriceGel: 180,
+      coverImageUrl: ev.cover_image_url || '',
     });
     setAiBrief('');
     setModalOpen(true);
@@ -148,6 +153,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
             estimatedAttendees: form.estimatedAttendees,
             autoAdmitOnScan: form.autoAdmitOnScan,
             hasVip: form.hasVip,
+            coverImageUrl: form.coverImageUrl || undefined,
           }),
         });
         showToast(lang === 'ka' ? 'ღონისძიება განახლდა' : 'Event updated', 'success');
@@ -156,7 +162,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
       } else {
         const res = await apiFetch<{ event: EventSummary }>('/events', {
           method: 'POST',
-          body: JSON.stringify(form),
+          body: JSON.stringify({ ...form, coverImageUrl: form.coverImageUrl || undefined }),
         });
         await refreshEvents();
         setSelectedEventId(res.event.id);
@@ -409,6 +415,36 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="sm:col-span-2">
+                <span className="block text-xs font-medium mb-1">{lang === 'ka' ? 'ქავერის ფოტო' : 'Cover photo'}</span>
+                <label className="relative flex h-36 cursor-pointer items-center justify-center overflow-hidden rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 text-xs font-semibold text-slate-500 hover:border-indigo-400 dark:border-slate-700 dark:bg-slate-950">
+                  {form.coverImageUrl ? (
+                    <img src={form.coverImageUrl} alt="" className="absolute inset-0 h-full w-full object-cover" />
+                  ) : null}
+                  <span className={`relative rounded-lg px-3 py-1.5 ${form.coverImageUrl ? 'bg-black/55 text-white' : ''}`}>
+                    {coverUploading ? (lang === 'ka' ? 'მუშავდება…' : 'Processing…') : form.coverImageUrl ? (lang === 'ka' ? 'ფოტოს შეცვლა' : 'Change photo') : (lang === 'ka' ? '+ ქავერის ატვირთვა' : '+ Upload cover')}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setCoverUploading(true);
+                      try {
+                        const dataUrl = await compressImageFile(file, { maxSide: 1600, maxBytes: 600_000 });
+                        setForm((f) => ({ ...f, coverImageUrl: dataUrl }));
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : 'Upload failed', 'error');
+                      } finally {
+                        setCoverUploading(false);
+                      }
+                    }}
+                  />
+                </label>
+              </div>
               <div className="sm:col-span-2">
                 <label className="block text-xs font-medium mb-1">{lang === 'ka' ? 'დასახელება' : 'Event Name'}</label>
                 <input

@@ -311,3 +311,36 @@ export async function recordArtifacts(eventId: string, body: Row) {
 }
 
 export { listRows, where };
+
+
+/**
+ * Deletes every ticket / invitation of an event (optionally one ticket type),
+ * together with their entry records, so counters and reports start from zero.
+ * Link registrations are removed too and the invitation counter is reset.
+ */
+export async function deleteAllPasses(eventId: string, body: Row) {
+  const u = await requirePerm('pass:revoke');
+  await assertEventAccess(u, eventId);
+  const categoryId = body?.categoryId ? String(body.categoryId) : null;
+  const passes = categoryId ? await byEvent(C.passes, eventId, where('category_id', '==', categoryId)) : await byEvent(C.passes, eventId);
+  const passIds = new Set(passes.map((p) => p.id));
+  const ops: Array<(b: WriteBatch) => void> = passes.map((p) => (b: WriteBatch) => b.delete(ref(C.passes, p.id)));
+  let admissions = 0;
+  for (const col of [C.admissions, C.scanAttempts, C.zoneLogs, C.artifacts]) {
+    const rows = await byEvent(col, eventId);
+    rows.filter((r) => !categoryId || passIds.has(r.pass_id)).forEach((r) => {
+      if (col === C.admissions) admissions++;
+      ops.push((b) => b.delete(ref(col, r.id)));
+    });
+  }
+  const inv = await getRow(C.invites, eventId);
+  if (!categoryId || categoryId === inv?.category_id) {
+    const regs = await byEvent(C.registrations, eventId);
+    regs.forEach((r) => ops.push((b) => b.delete(ref(C.registrations, r.id))));
+    if (inv) ops.push((b) => b.update(ref(C.invites, eventId), { allocated: 0, last_reg: null }));
+  }
+  ops.push(auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'PASSES_DELETED_ALL', targetType: 'event', targetId: eventId, after: { passes: passes.length, admissions, categoryId } }));
+  await commitInChunks(ops);
+  invalidateStats(eventId);
+  return { deleted: passes.length, admissions };
+}

@@ -1,4 +1,5 @@
-import React, { lazy, Suspense } from 'react';
+import React, { lazy, Suspense, useState } from 'react';
+import { compressImageFile } from '../lib/imageCompress';
 import {
   ArrowLeft, BarChart3, CalendarDays, ChevronDown, LayoutDashboard, Link2, ListChecks, MapPin, Palette, QrCode, Settings2, Ticket,
 } from 'lucide-react';
@@ -39,7 +40,8 @@ const PAGE_OF_TAB: Record<WorkspaceTab, PageId> = {
 };
 
 export const EventWorkspacePage: React.FC<{ page: PageId; onNavigate: (p: PageId) => void }> = ({ page, onNavigate }) => {
-  const { events, selectedEvent, selectedEventId, setSelectedEventId, can, lang, t } = useApp();
+  const { events, selectedEvent, selectedEventId, setSelectedEventId, can, lang, t, apiFetch, refreshEvents, refreshEventContext, showToast } = useApp();
+  const [coverBusy, setCoverBusy] = useState(false);
   const L = (ka: string, en: string) => (lang === 'ka' ? ka : en);
   const tab = TAB_OF[page] || 'event-dashboard';
   const openTab = (next: WorkspaceTab) => onNavigate(PAGE_OF_TAB[next]);
@@ -91,9 +93,38 @@ export const EventWorkspacePage: React.FC<{ page: PageId; onNavigate: (p: PageId
           <button type="button" onClick={() => onNavigate('events')} className="icon-button hidden sm:inline-flex" aria-label={t.nav.events}>
             <ArrowLeft className="h-4 w-4" />
           </button>
-          {selectedEvent.cover_image_url && (
-            <img src={selectedEvent.cover_image_url} alt="" className="hidden h-14 w-14 shrink-0 rounded-xl object-cover sm:block" />
-          )}
+          <label
+            title={L('ქავერის შეცვლა', 'Change cover')}
+            className={`relative h-14 w-14 shrink-0 overflow-hidden rounded-xl bg-slate-100 dark:bg-slate-800 ${can('event:edit') ? 'cursor-pointer' : ''}`}
+          >
+            {selectedEvent.cover_image_url && <img src={selectedEvent.cover_image_url} alt="" className="h-full w-full object-cover" />}
+            {can('event:edit') && (
+              <>
+                <span className="absolute inset-x-0 bottom-0 bg-black/55 py-0.5 text-center text-[9px] font-bold text-white">{coverBusy ? '…' : L('შეცვლა', 'Edit')}</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (!file) return;
+                    setCoverBusy(true);
+                    try {
+                      const coverImageUrl = await compressImageFile(file, { maxSide: 1600, maxBytes: 600_000 });
+                      await apiFetch(`/events/${selectedEventId}`, { method: 'PATCH', body: JSON.stringify({ coverImageUrl }) });
+                      await Promise.all([refreshEvents(), refreshEventContext()]);
+                      showToast(L('ქავერი შენახულია', 'Cover saved'), 'success');
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : 'Upload failed', 'error');
+                    } finally {
+                      setCoverBusy(false);
+                    }
+                  }}
+                />
+              </>
+            )}
+          </label>
           <div className="min-w-0 flex-1">
             <div className="relative inline-flex max-w-full items-center">
               <select
