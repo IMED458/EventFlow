@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { jsPDF } from 'jspdf';
-import { ArrowLeft, CalendarDays, Check, Download, FileDown, LoaderCircle, LogOut, MapPin, ShieldCheck, Ticket } from 'lucide-react';
+import { ArrowLeft, CalendarDays, Check, Download, FileDown, LoaderCircle, LogOut, MapPin, QrCode, ShieldCheck, Ticket } from 'lucide-react';
 import { InvitationTemplate, generateSingleInvitationPng } from '../lib/invitationRenderer';
 import { fallbackInviteTemplate, toPassPayload } from '../lib/inviteDesign';
 import { request } from '../firebase/api';
@@ -474,9 +474,32 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
                 </p>
               )}
               {isOpen && (
-                <button type="button" onClick={() => { setLookup(!lookup); setError(''); setTouched(false); }} className="block w-full text-center text-xs font-semibold text-stone-500 underline-offset-4 hover:underline">
-                  {lookup ? L('ახალი რეგისტრაცია', 'Register instead') : L('უკვე დარეგისტრირებული ხართ? ნახეთ მოსაწვევები', 'Already registered? View your invitations')}
-                </button>
+                <>
+                  <div className="flex items-center gap-3 pt-2 text-[11px] font-semibold uppercase tracking-[0.18em] text-stone-400">
+                    <span className="h-px flex-1 bg-stone-200" />
+                    {L('ან', 'or')}
+                    <span className="h-px flex-1 bg-stone-200" />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => { setLookup(!lookup); setError(''); setTouched(false); }}
+                    className="flex w-full items-center gap-4 rounded-2xl border-2 border-stone-900 bg-stone-50 px-4 py-4 text-left transition hover:bg-stone-100"
+                  >
+                    <span className="grid h-12 w-12 shrink-0 place-items-center rounded-xl bg-stone-900 text-white">
+                      {lookup ? <ArrowLeft className="h-5 w-5" /> : <QrCode className="h-6 w-6" />}
+                    </span>
+                    <span className="min-w-0">
+                      <span className="block text-[15px] font-bold text-stone-900">
+                        {lookup ? L('ახალი რეგისტრაცია', 'New registration') : L('უკვე გაქვთ მოსაწვევი?', 'Already have an invitation?')}
+                      </span>
+                      <span className="mt-0.5 block text-xs leading-snug text-stone-500">
+                        {lookup
+                          ? L('დაბრუნდით და მიიღეთ ახალი მოსაწვევი', 'Go back and get a new invitation')
+                          : L('ნახეთ და გადმოწერეთ თქვენი მოსაწვევები — საკმარისია ტელეფონის ნომერი', 'See and download your invitations — your phone number is enough')}
+                      </span>
+                    </span>
+                  </button>
+                </>
               )}
             </form>
           </section>
