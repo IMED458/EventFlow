@@ -100,7 +100,7 @@ export const MainDashboardPage: React.FC<{ onNavigate: (p: PageId) => void }> = 
           <div className="grid lg:grid-cols-12">
             <div className="relative min-h-64 overflow-hidden bg-slate-900 lg:col-span-5 lg:min-h-[390px]">
               <img
-                src={featured.cover_image_url || '/src/assets/images/event_summer_festival_1794512419707.jpg'}
+                src={featured.cover_image_url || 'assets/images/event_summer_festival_1794512419707.jpg'}
                 alt={featured.name}
                 referrerPolicy="no-referrer"
                 className="absolute inset-0 h-full w-full object-cover transition duration-700 hover:scale-[1.03]"

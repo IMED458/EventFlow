@@ -141,7 +141,7 @@ export const LoginPage: React.FC = () => {
   return (
     <div className="min-h-screen bg-white text-slate-900 dark:bg-slate-950 dark:text-slate-100 lg:grid lg:grid-cols-[1.05fr_0.95fr]">
       <section className="relative hidden min-h-screen overflow-hidden bg-slate-950 lg:block">
-        <img src="/src/assets/images/event_summer_festival_1794512419707.jpg" alt="Tbilisi event" className="absolute inset-0 h-full w-full object-cover opacity-75" />
+        <img src="assets/images/event_summer_festival_1794512419707.jpg" alt="Tbilisi event" className="absolute inset-0 h-full w-full object-cover opacity-75" />
         <div className="absolute inset-0 bg-gradient-to-br from-slate-950/40 via-slate-950/25 to-indigo-950/85" />
         <div className="relative flex h-full min-h-screen flex-col justify-between p-10 xl:p-14">
           <div className="flex items-center gap-3 text-white">

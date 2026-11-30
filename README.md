@@ -77,6 +77,41 @@ Built with React, TypeScript, Tailwind CSS, Express, and persistent SQLite (`nod
 
 ---
 
+## Hosting: Firebase + GitHub Pages (current setup)
+
+EventFlow runs entirely in the browser. **There is no server**:
+
+- **Firestore** stores everything (events, guests, tickets, invitations, designs incl. uploaded artwork, scans, audit).
+- **Firebase Auth** (Email/Password) signs staff in. Roles live in `members/{uid}`.
+- **GitHub Pages** hosts the built site (`.github/workflows/deploy.yml` builds `dist/` on every push to `main`).
+- `firestore.rules` protect the data: guests (not logged in) can only register through the invitation link — one registration per phone per event, never above the limit — and read their own invitations.
+- Uploaded design images are compressed in the browser (≤ ~650 KB) and saved inside the design document, so the free Spark plan is enough (no Storage bucket).
+- The QR holds only a random token. Scanning runs in a Firestore transaction, so one code can never be used twice, even from two gates at the same moment.
+
+### One-time setup
+
+1. Firebase Console → **Authentication → Sign-in method → Email/Password → Enable**.
+2. Firebase Console → **Firestore → Rules**: paste `firestore.rules` and publish
+   (or `npx firebase login` with the project owner's account, then `npm run deploy:rules`, which also creates the indexes).
+3. GitHub → repo **Settings → Pages → Source: GitHub Actions**.
+4. Open the site — the first screen creates the organisation and the first admin account.
+
+Invitation links look like `https://<user>.github.io/EventFlow/#/invite/<token>`.
+
+### Development & tests
+
+```bash
+npm run dev            # against the real Firebase project
+npm run dev:emulator   # against local emulators (run `npx firebase emulators:start --only firestore,auth --project demo-eventflow`)
+npm test               # emulator end-to-end tests incl. security rules (needs Java)
+```
+
+Code: `src/firebase/` (Firestore data layer — `api/*` answers the same paths the old Express server did, so pages are unchanged), `firestore.rules`, `firestore.indexes.json`. The old Express/SQLite server (`server.ts`, `src/server/`) is no longer used.
+
+### Free plan limits
+
+Spark: 50k reads / 20k writes per day. A scan costs ~3 reads + 2 writes. For one night with thousands of entries, switch the project to **Blaze** (pay-as-you-go keeps the same free allowance; a large event typically costs cents) so the daily cap can never stop the door scanners. Set a budget alert.
+
 ## Event Workspace (how to use)
 
 1. **Events → New event** — name, venue, date, capacity. Categories, guest lists and designs are created automatically.
@@ -101,8 +136,6 @@ Rules enforced on the server:
 - Pause / close stops new registrations; registered guests still open their invitations. "New link" replaces the URL without touching issued invitations.
 - QR codes carry only a random signed token (no phone or name). Scans are validated server-side and marked used atomically.
 - Rate limits per IP, phone and event; honeypot field against bots. OTP codes are stored only as HMAC hashes, 5 attempts, 5-minute expiry.
-
-SMS: set `SMS_PROVIDER` (`test`, `twilio`, `smsoffice`) — see `.env.example`. In `test` mode no SMS is sent; the code is logged and, outside production, shown on the page.
 
 Data model: `migrations/003_public_invites.sql` (+ columns added in `src/server/db.ts`). Invitations are ordinary `passes` linked to `invitation_registrations`, so designs, scanner, reports and revocation work unchanged. Code: `src/server/services/publicInviteService.ts`, `src/server/inviteRoutes.ts`, `src/server/workspaceRoutes.ts` (universal scanner + summary), `src/pages/PublicInvitePage.tsx`, `src/components/workspace/*`. Tests: `tests/publicInvites.test.ts` covers the 15 business scenarios.
 

@@ -5,6 +5,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // Relative base: the built site works from any GitHub Pages path (e.g. /EventFlow/).
+    base: './',
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {

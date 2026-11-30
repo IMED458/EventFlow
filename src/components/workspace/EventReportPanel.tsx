@@ -26,14 +26,14 @@ interface SummaryResponse {
 
 /** Final event report: who came in, what was scanned, what was left unused. */
 export const EventReportPanel: React.FC = () => {
-  const { selectedEventId, selectedEvent, apiFetch, lang, liveStats } = useApp();
+  const { selectedEventId, selectedEvent, apiFetch, lang } = useApp();
   const L = (ka: string, en: string) => (lang === 'ka' ? ka : en);
   const [data, setData] = useState<SummaryResponse | null>(null);
 
   useEffect(() => {
     if (!selectedEventId) return;
     apiFetch<SummaryResponse>(`/events/${selectedEventId}/summary`).then(setData).catch(() => setData(null));
-  }, [selectedEventId, apiFetch, liveStats]);
+  }, [selectedEventId, apiFetch]);
 
   if (!data || !data.stats) {
     return <div className="surface-card grid min-h-40 place-items-center"><LoaderCircle className="h-5 w-5 animate-spin text-slate-400" /></div>;

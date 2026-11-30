@@ -57,7 +57,17 @@ function AppRouter() {
 
 export default function App() {
   // Guests open the shared registration link without any account.
-  const inviteMatch = typeof window !== 'undefined' ? window.location.pathname.match(/^\/invite\/([A-Za-z0-9_-]{6,64})\/?$/) : null;
+  // GitHub Pages has no server-side routing, so the link is …/#/invite/<token>.
+  const [hash, setHash] = useState(() => (typeof window !== 'undefined' ? window.location.hash : ''));
+  useEffect(() => {
+    const onHash = () => setHash(window.location.hash);
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+  const inviteMatch =
+    typeof window !== 'undefined'
+      ? hash.match(/^#\/invite\/([A-Za-z0-9_-]{6,64})\/?$/) || window.location.pathname.match(/\/invite\/([A-Za-z0-9_-]{6,64})\/?$/)
+      : null;
   if (inviteMatch) {
     return (
       <Suspense fallback={<div className="min-h-screen bg-stone-50" />}>

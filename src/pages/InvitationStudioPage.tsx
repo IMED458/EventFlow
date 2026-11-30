@@ -12,6 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
+import { compressImageFile } from '../lib/imageCompress';
 import {
   InvitationTemplate,
   TemplateElement,
@@ -163,17 +164,19 @@ export const InvitationStudioPage: React.FC = () => {
     };
   };
 
-  const handleUploadBg = (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Artwork is compressed in the browser and saved inside the design in Firestore
+  // (free plan friendly — no Storage bucket needed). Press "Save" to keep it.
+  const handleUploadBg = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !activeTpl) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || '');
-      setActiveTpl({ ...activeTpl, background_url: dataUrl });
-      showToast(lang === 'ka' ? 'ფონი აიტვირთა' : 'Artwork uploaded', 'success');
-    };
-    reader.readAsDataURL(file);
     e.target.value = '';
+    if (!file || !activeTpl) return;
+    try {
+      const dataUrl = await compressImageFile(file);
+      setActiveTpl({ ...activeTpl, background_url: dataUrl });
+      showToast(lang === 'ka' ? 'ფონი აიტვირთა — დააჭირეთ „შენახვას“' : 'Artwork uploaded — press Save', 'success');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Upload failed', 'error');
+    }
   };
 
   const addElement = (type: 'qr' | 'placeholder' | 'text', placeholderKey = '', sampleText = '') => {

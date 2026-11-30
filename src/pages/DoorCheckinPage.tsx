@@ -80,6 +80,9 @@ export const DoorCheckinPage: React.FC = () => {
   const [selectedGuest, setSelectedGuest] = useState<Record<string, any> | null>(null);
   const [guestPeopleCount, setGuestPeopleCount] = useState(1);
   const [recentAdmissions, setRecentAdmissions] = useState<Array<Record<string, any>>>([]);
+  // Entries counted on this device since the last stats refresh (saves Firestore reads at busy doors).
+  const [localAdmitted, setLocalAdmitted] = useState(0);
+  useEffect(() => setLocalAdmitted(0), [liveStats]);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -133,6 +136,19 @@ export const DoorCheckinPage: React.FC = () => {
   useEffect(() => {
     loadRecentLogs();
   }, [loadRecentLogs]);
+
+  // Recent-entries list: refresh at most every 15 s while scanning fast.
+  const logsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadRecentLogsSoon = useCallback(() => {
+    if (logsTimer.current) return;
+    logsTimer.current = setTimeout(() => {
+      logsTimer.current = null;
+      loadRecentLogs();
+    }, 15_000);
+  }, [loadRecentLogs]);
+  useEffect(() => () => {
+    if (logsTimer.current) clearTimeout(logsTimer.current);
+  }, []);
 
   // Guest search debounced
   useEffect(() => {
@@ -197,7 +213,8 @@ export const DoorCheckinPage: React.FC = () => {
         );
         setScanResult(null);
         setManualCode('');
-        await Promise.all([loadRecentLogs(), refreshEventContext()]);
+        setLocalAdmitted((n) => n + (res.zoneOnly ? 0 : count));
+        loadRecentLogsSoon();
       } catch (err) {
         playTone('error');
         navigator.vibrate?.([120, 60, 120]);
@@ -454,7 +471,7 @@ export const DoorCheckinPage: React.FC = () => {
             <span>
               {lang === 'ka' ? 'შესული:' : 'Admitted:'}{' '}
               <strong className="text-emerald-600 dark:text-emerald-400">
-                {Number((liveStats as any).totalPeopleAdmitted || 0).toLocaleString()}
+                {(Number((liveStats as any).totalPeopleAdmitted || 0) + localAdmitted).toLocaleString()}
               </strong>
             </span>
             <span>

@@ -33,7 +33,7 @@ export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void; emb
   const {
     selectedEvent,
     selectedEventId,
-    liveStats,
+    liveStats: contextStats,
     refreshEventContext,
     refreshEvents,
     apiFetch,
@@ -46,6 +46,23 @@ export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void; emb
   } = useApp();
 
   const [activeTab, setActiveTab] = useState<EventTab>('overview');
+  // Charts need the full breakdown; the shared context only carries light counts.
+  const [liveStats, setFullStats] = useState<Record<string, unknown> | null>(null);
+  useEffect(() => {
+    if (!selectedEventId) return;
+    let alive = true;
+    const load = () =>
+      apiFetch<{ stats: Record<string, unknown> }>(`/events/${selectedEventId}/stats`)
+        .then((r) => alive && setFullStats(r.stats))
+        .catch(() => alive && setFullStats((prev) => prev || contextStats));
+    load();
+    const timer = setInterval(() => document.visibilityState === 'visible' && load(), 60_000);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedEventId, apiFetch]);
   const [preferredTemplateId, setPreferredTemplateId] = useState<string>('');
 
   const [categories, setCategories] = useState<Array<Record<string, any>>>([]);

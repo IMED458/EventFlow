@@ -72,7 +72,7 @@ export const InvitesPanel: React.FC = () => {
   const canIssue = can('pass:issue');
   const canRevoke = can('pass:revoke');
 
-  const link = data?.settings.token ? `${window.location.origin}/invite/${data.settings.token}` : '';
+  const link = data?.settings.token ? `${window.location.origin}${window.location.pathname}#/invite/${data.settings.token}` : '';
 
   const load = useCallback(async () => {
     if (!selectedEventId) return;
@@ -151,7 +151,7 @@ export const InvitesPanel: React.FC = () => {
           maxPerPhone: Number(form.maxPerPhone),
           registrationStart: fromLocalInput(form.start),
           registrationDeadline: fromLocalInput(form.deadline),
-          smsRequired: form.smsRequired,
+          smsRequired: false,
         }),
       });
       setData(res);
@@ -256,8 +256,14 @@ export const InvitesPanel: React.FC = () => {
     }
   };
 
-  const exportRows = (format: 'csv' | 'xlsx') => {
-    const rows = regs.map((r) => ({
+  const exportRows = async (format: 'csv' | 'xlsx') => {
+    let all = regs;
+    try {
+      all = (await apiFetch<{ registrations: Registration[] }>(`/events/${selectedEventId}/invites/registrations?all=1`)).registrations;
+    } catch {
+      // fall back to what is on screen
+    }
+    const rows = all.map((r) => ({
       [L('სახელი და გვარი', 'Full name')]: `${r.firstName} ${r.lastName}`,
       [L('ტელეფონი', 'Phone')]: r.phone,
       [L('დადასტურებული', 'Verified')]: r.verified ? 'Yes' : 'No',
@@ -368,8 +374,8 @@ export const InvitesPanel: React.FC = () => {
             <div>
               <h3 className="text-sm font-bold">{configured ? L('რეგისტრაციის პარამეტრები', 'Registration settings') : L('საჯარო მოსაწვევის ჩართვა', 'Enable public invitations')}</h3>
               <p className="mt-0.5 max-w-xl text-xs text-slate-500">
-                {L('ერთი ლინკი ყველასთვის: სტუმარი წერს სახელს, გვარს, ნომერს და რაოდენობას, ადასტურებს SMS-ით და იღებს თავის QR მოსაწვევებს.',
-                  'One link for everyone: guests enter name, phone and quantity, confirm by SMS, and receive their own QR invitations.')}
+                {L('ერთი ლინკი ყველასთვის: სტუმარი წერს სახელს, გვარს, ნომერს და რაოდენობას და მაშინვე იღებს თავის QR მოსაწვევებს. ერთ ნომერზე — ერთი რეგისტრაცია.',
+                  'One link for everyone: guests enter name, phone and quantity and get their own QR invitations right away. One registration per phone.')}
               </p>
             </div>
             <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-semibold">
@@ -396,18 +402,7 @@ export const InvitesPanel: React.FC = () => {
             <Field label={L('რეგისტრაციის დასრულება', 'Registration deadline')}>
               <input type="datetime-local" value={form.deadline} onChange={(e) => setForm({ ...form, deadline: e.target.value })} className="field" />
             </Field>
-            <Field label={L('ნომრის დადასტურება', 'Phone verification')}>
-              <label className="field flex cursor-pointer items-center gap-2">
-                <input type="checkbox" checked={form.smsRequired} onChange={(e) => setForm({ ...form, smsRequired: e.target.checked })} className="h-4 w-4 accent-indigo-600" />
-                <span className="text-sm">{L('SMS კოდით (რეკომენდებული)', 'SMS code (recommended)')}</span>
-              </label>
-            </Field>
           </div>
-          {!form.smsRequired && (
-            <p className="mt-3 rounded-xl bg-amber-50 px-3 py-2 text-xs text-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-              {L('SMS-ის გარეშე უკვე რეგისტრირებული ნომერი თავის მოსაწვევებს სხვა მოწყობილობიდან ვერ ნახავს.', 'Without SMS, an already registered number cannot reopen its invitations from another device.')}
-            </p>
-          )}
           <div className="mt-4 flex justify-end">
             <button type="submit" disabled={saving} className="btn-primary">
               {saving && <LoaderCircle className="h-4 w-4 animate-spin" />}

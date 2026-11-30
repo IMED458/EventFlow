@@ -1,0 +1,196 @@
+rules_version = '2';
+
+// ═══════════════════════════════════════════════════════════════════════════
+// EventFlow — Firestore Security Rules
+//
+// Staff sign in with Firebase Auth (email + password). Their role lives in
+// /members/{uid}. Guests never sign in: they can only
+//   • read an event's public invitation page,
+//   • create ONE registration per phone per event, plus exactly the passes it
+//     asks for, while the shared counter stays under the event limit,
+//   • read a registration / pass by its (unguessable) id.
+// Everything else needs an active staff account.
+// ═══════════════════════════════════════════════════════════════════════════
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ── helpers ────────────────────────────────────────────────────────────
+    function doc(path) { return get(/databases/$(database)/documents/$(path)); }
+    function member() { return get(/databases/$(database)/documents/members/$(request.auth.uid)).data; }
+    function isMember() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/members/$(request.auth.uid))
+        && member().is_active == true;
+    }
+    function role() { return member().role_code; }
+    function isAdmin() { return isMember() && role() in ['super_admin', 'org_admin']; }
+    // Can configure events, tickets, guests, designs.
+    function isEditor() { return isMember() && role() in ['super_admin', 'org_admin', 'event_manager', 'ticket_manager']; }
+    // Door roles may only touch check-in data.
+    function isDoor() { return isMember() && role() in ['door_supervisor', 'door_staff', 'vip_staff']; }
+
+    function onlyChanges(keys) {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys);
+    }
+
+    // ── setup / organisation / staff ───────────────────────────────────────
+    match /meta/setup {
+      allow get: if true;                       // "does the system need first-run setup?"
+      allow create: if request.auth != null
+        && existsAfter(/databases/$(database)/documents/members/$(request.auth.uid))
+        && getAfter(/databases/$(database)/documents/members/$(request.auth.uid)).data.role_code == 'super_admin';
+      allow update, delete: if false;
+    }
+
+    match /orgs/{orgId} {
+      allow read: if isMember();
+      allow create: if request.auth != null && !exists(/databases/$(database)/documents/meta/setup);
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+
+    match /members/{uid} {
+      allow read: if isMember() || (request.auth != null && request.auth.uid == uid);
+      // First-run: the very first account becomes super_admin.
+      allow create: if (request.auth != null && request.auth.uid == uid
+                        && !exists(/databases/$(database)/documents/meta/setup)
+                        && request.resource.data.role_code == 'super_admin'
+                        && existsAfter(/databases/$(database)/documents/meta/setup))
+                    || isAdmin();
+      allow update: if isAdmin()
+        || (isMember() && request.auth.uid == uid && onlyChanges(['full_name', 'phone', 'updated_at']));
+      allow delete: if isAdmin();
+    }
+
+    // ── event configuration (editors write, all staff read) ────────────────
+    match /events/{id}      { allow read: if isMember(); allow write: if isEditor(); }
+    match /zones/{id}       { allow read: if isMember(); allow write: if isEditor(); }
+    match /gates/{id}       { allow read: if isMember(); allow write: if isEditor(); }
+    match /eventStaff/{id}  { allow read: if isMember(); allow write: if isAdmin() || isEditor(); }
+    match /categories/{id}  { allow read: if isMember(); allow write: if isEditor(); }
+    match /guestLists/{id}  { allow read: if isMember(); allow write: if isEditor(); }
+    match /guests/{id} {
+      allow read: if isMember();
+      allow write: if isEditor();
+    }
+    match /artifacts/{id}   { allow read: if isMember(); allow create: if isEditor(); }
+
+    // Designs: guests need to `get` the one used on their invitation.
+    match /templates/{id} {
+      allow get: if true;
+      allow list: if isMember();
+      allow write: if isEditor();
+    }
+
+    // ── passes (tickets & invitations) ─────────────────────────────────────
+    match /passes/{passId} {
+      allow get: if true;                       // ids are random; a guest reads only ids listed on their registration
+      allow list: if isMember();
+      allow create: if isEditor() || validPublicPass(passId)
+        // door supervisors admitting a guest-list name without a ticket
+        || (isMember() && request.resource.data.pass_type == 'manual_list_entry'
+            && request.resource.data.status == 'active' && request.resource.data.used_admissions == 0);
+      // Door staff can only record usage — never re-activate or change a pass.
+      allow update: if isEditor()
+        || (isMember() && onlyChanges(['used_admissions', 'used', 'last_entry_at', 'last_gate_id', 'updated_at'])
+            && request.resource.data.used_admissions >= 0
+            // only supervisors may lower the count (= reverse an entry)
+            && (request.resource.data.used_admissions >= resource.data.used_admissions
+                || role() in ['door_supervisor', 'event_manager'])
+            && request.resource.data.used_admissions <= resource.data.allowed_admissions
+            && resource.data.status == 'active');
+      allow delete: if isEditor();
+    }
+
+    // ── check-in records ───────────────────────────────────────────────────
+    match /admissions/{id} {
+      allow read: if isMember();
+      allow create: if isMember() && request.resource.data.operator_user_id == request.auth.uid;
+      allow update: if isMember() && role() in ['super_admin', 'org_admin', 'event_manager', 'door_supervisor']
+                     && onlyChanges(['status', 'reversed_at', 'reversed_by', 'reversal_reason']);
+      allow delete: if false;
+    }
+    match /scanAttempts/{id} { allow read: if isMember(); allow create: if isMember(); }
+    match /zoneLogs/{id}     { allow read: if isMember(); allow create: if isMember(); }
+    match /audit/{id}        { allow read: if isMember(); allow create: if isMember(); }
+
+    // ── public invitation link ─────────────────────────────────────────────
+    match /inviteLinks/{token} {
+      allow get: if true;
+      allow list: if isMember();
+      allow write: if isEditor();
+    }
+
+    // One doc per event: public settings + the atomic "allocated" counter.
+    match /invites/{eventId} {
+      allow get: if true;
+      allow list: if isMember();
+      allow create, delete: if isEditor();
+      allow update: if isEditor() || validPublicCounterUpdate();
+    }
+
+    match /registrations/{regId} {
+      allow get: if true;                       // id = sha256(event|phone): knowing the phone is the key
+      allow list: if isMember();
+      allow create: if isEditor() || validPublicRegistration(regId);
+      allow update, delete: if isEditor();
+    }
+
+    // ── public write validation ────────────────────────────────────────────
+    function regPath(regId) { return /databases/$(database)/documents/registrations/$(regId); }
+    function invitePath(eventId) { return /databases/$(database)/documents/invites/$(eventId); }
+
+    function validPublicCounterUpdate() {
+      let regId = request.resource.data.last_reg;
+      return onlyChanges(['allocated', 'last_reg'])
+        && regId is string
+        && !exists(regPath(regId))
+        && existsAfter(regPath(regId))
+        && getAfter(regPath(regId)).data.event_id == resource.data.event_id
+        && request.resource.data.allocated == resource.data.allocated + getAfter(regPath(regId)).data.requested
+        && request.resource.data.allocated <= resource.data.limit;
+    }
+
+    function validPublicRegistration(regId) {
+      let d = request.resource.data;
+      let inv = get(invitePath(d.event_id)).data;
+      let invAfter = getAfter(invitePath(d.event_id)).data;
+      return d.keys().hasOnly(['event_id', 'first_name', 'last_name', 'phone', 'status', 'source',
+                               'requested', 'pass_ids', 'created_at', 'updated_at', 'verified', 'search_tokens'])
+        && d.search_tokens is list && d.search_tokens.size() <= 120
+        && d.source == 'public' && d.status == 'active' && d.verified == false
+        && d.phone is string && d.phone.matches('^[+][0-9]{8,15}$')
+        && regId == hashing.sha256(d.event_id + '|' + d.phone).toHexString().lower()
+        && d.first_name is string && d.first_name.size() > 0 && d.first_name.size() <= 80
+        && d.last_name is string && d.last_name.size() > 0 && d.last_name.size() <= 80
+        && d.requested is int && d.requested >= 1 && d.requested <= inv.max_per_phone
+        && d.pass_ids is list && d.pass_ids.size() == d.requested
+        && inv.enabled == true && inv.status == 'active'
+        && (inv.reg_start == null || request.time >= inv.reg_start)
+        && (inv.reg_deadline == null || request.time <= inv.reg_deadline)
+        && invAfter.last_reg == regId
+        && invAfter.allocated == inv.allocated + d.requested
+        && invAfter.allocated <= inv.limit;
+    }
+
+    function validPublicPass(passId) {
+      let d = request.resource.data;
+      let reg = getAfter(regPath(d.registration_id)).data;
+      let inv = get(invitePath(d.event_id)).data;
+      return d.registration_id is string
+        && !exists(regPath(d.registration_id))
+        && reg.source == 'public'
+        && passId in reg.pass_ids
+        && d.event_id == reg.event_id
+        && d.category_id == inv.category_id
+        && d.template_id == inv.template_id
+        && d.status == 'active' && d.used_admissions == 0 && d.used == false
+        && d.allowed_admissions == 1 && d.allow_reentry == false
+        && d.issue_source == 'automatic'
+        && d.holder_name == reg.first_name + ' ' + reg.last_name
+        && d.qr_token is string && d.qr_token.size() >= 20
+        && d.qr_hash is string && d.qr_hash.size() == 64;
+    }
+  }
+}

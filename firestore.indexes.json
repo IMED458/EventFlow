@@ -1,0 +1,55 @@
+{
+  "indexes": [
+    { "collectionGroup": "guests", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "guests", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "guest_list_id", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "guests", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "is_vip", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "guests", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "guest_list_id", "order": "ASCENDING" }, { "fieldPath": "is_vip", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "guests", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "search_tokens", "arrayConfig": "CONTAINS" } ] },
+
+    { "collectionGroup": "passes", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "used", "order": "ASCENDING" } ] },
+    { "collectionGroup": "passes", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "category_id", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "used", "order": "ASCENDING" } ] },
+    { "collectionGroup": "passes", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "category_id", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "used", "order": "ASCENDING" } ] },
+    { "collectionGroup": "passes", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "used", "order": "ASCENDING" }, { "fieldPath": "guest_id", "order": "ASCENDING" } ] },
+    { "collectionGroup": "passes", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "guest_list_id", "order": "ASCENDING" }, { "fieldPath": "used", "order": "ASCENDING" } ] },
+    { "collectionGroup": "passes", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "guest_id", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" } ] },
+
+    { "collectionGroup": "admissions", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "admissions", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "operator_user_id", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "admissions", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "method", "order": "ASCENDING" } ] },
+    { "collectionGroup": "admissions", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "gate_id", "order": "ASCENDING" } ] },
+    { "collectionGroup": "admissions", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "hour_key", "order": "ASCENDING" } ] },
+
+    { "collectionGroup": "scanAttempts", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "scanAttempts", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "operator_user_id", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "zoneLogs", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "zoneLogs", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "zone_id", "order": "ASCENDING" }, { "fieldPath": "result", "order": "ASCENDING" }, { "fieldPath": "direction", "order": "ASCENDING" } ] },
+    { "collectionGroup": "audit", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+
+    { "collectionGroup": "registrations", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "registrations", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "event_id", "order": "ASCENDING" }, { "fieldPath": "search_tokens", "arrayConfig": "CONTAINS" } ] }
+  ],
+  "fieldOverrides": []
+}

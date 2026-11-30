@@ -34,7 +34,7 @@ function kindOf(name: string): Kind | 'public' | 'other' {
 
 /** "How many of each" — the first thing an organizer sees inside an event. Every number is editable in place. */
 export const EventOverviewPanel: React.FC<{ onOpenTab: (t: WorkspaceTab) => void }> = ({ onOpenTab }) => {
-  const { selectedEventId, apiFetch, can, lang, showToast, zones, gates, liveStats } = useApp();
+  const { selectedEventId, apiFetch, can, lang, showToast, zones, gates } = useApp();
   const L = (ka: string, en: string) => (lang === 'ka' ? ka : en);
   const [cats, setCats] = useState<Category[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
@@ -60,7 +60,7 @@ export const EventOverviewPanel: React.FC<{ onOpenTab: (t: WorkspaceTab) => void
   useEffect(() => {
     setLoading(true);
     load();
-  }, [load, liveStats]);
+  }, [load]);
 
   const saveQty = async (cat: Category, value: number) => {
     if (!Number.isFinite(value) || value < 1 || value === Number(cat.total_quantity)) return;

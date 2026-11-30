@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { Lang, getT } from '../lib/i18n';
 import { PermissionCode, RoleCode, hasPermission } from '../lib/domain';
+import { request as firebaseRequest } from '../firebase/api';
 
 export interface AuthUser {
   id: string;
@@ -88,7 +89,6 @@ const AppContext = createContext<AppContextValue | null>(null);
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
-  const tokenRef = useRef<string | null>(null);
 
   const [lang, setLang] = useState<Lang>('ka');
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -141,39 +141,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 4200);
   }, []);
 
+  // All data lives in Firebase (Firestore + Auth). `apiFetch` keeps the old
+  // REST-style contract so every page works unchanged.
   const apiFetch = useCallback(async <T = unknown>(path: string, init: RequestInit = {}): Promise<T> => {
-    const headers: Record<string, string> = {
-      ...(init.headers as Record<string, string> | undefined),
-    };
-    if (init.body && !(init.body instanceof FormData) && !headers['Content-Type']) {
-      headers['Content-Type'] = 'application/json';
-    }
-    if (tokenRef.current) {
-      headers['Authorization'] = `Bearer ${tokenRef.current}`;
-    }
-
-    const res = await fetch(`/api${path}`, {
-      ...init,
-      headers,
-      credentials: 'include',
-    });
-
-    const text = await res.text();
-    let json: Record<string, unknown> = {};
+    const body = typeof init.body === 'string' && init.body ? JSON.parse(init.body) : undefined;
     try {
-      json = text ? JSON.parse(text) : {};
-    } catch {
-      json = { error: text || 'Server error' };
-    }
-
-    if (!res.ok) {
-      if (res.status === 401 && path !== '/auth/me' && path !== '/auth/login') {
+      return await firebaseRequest<T>(init.method || 'GET', path, body);
+    } catch (err) {
+      const status = (err as { status?: number }).status;
+      if (status === 401 && path !== '/auth/me' && path !== '/auth/login') {
         setUser(null);
       }
-      throw new Error(String(json.error || `Request failed (${res.status})`));
+      throw err instanceof Error ? err : new Error(String(err));
     }
-
-    return json as T;
   }, []);
 
   const refreshEvents = useCallback(async () => {
@@ -192,22 +172,33 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [user, apiFetch]);
 
+  // Throttled: scanners call this after every entry; Firestore reads are metered.
+  const lastContextLoad = useRef<{ id: string; at: number; pending: Promise<void> | null }>({ id: '', at: 0, pending: null });
   const refreshEventContext = useCallback(async () => {
     if (!user || !selectedEventId) return;
-    try {
-      const res = await apiFetch<{
-        event: EventSummary;
-        gates: Array<Record<string, unknown>>;
-        zones: Array<Record<string, unknown>>;
-        stats: Record<string, unknown>;
-      }>(`/events/${selectedEventId}`);
-      setSelectedEvent(res.event);
-      setGates(res.gates);
-      setZones(res.zones);
-      setLiveStats(res.stats);
-    } catch {
-      // ignore if user lost access
-    }
+    const state = lastContextLoad.current;
+    if (state.id === selectedEventId && state.pending) return state.pending;
+    if (state.id === selectedEventId && Date.now() - state.at < 5_000) return;
+    const run = (async () => {
+      try {
+        const res = await apiFetch<{
+          event: EventSummary;
+          gates: Array<Record<string, unknown>>;
+          zones: Array<Record<string, unknown>>;
+          stats: Record<string, unknown>;
+        }>(`/events/${selectedEventId}`);
+        setSelectedEvent(res.event);
+        setGates(res.gates);
+        setZones(res.zones);
+        setLiveStats(res.stats);
+      } catch {
+        // ignore if user lost access
+      } finally {
+        lastContextLoad.current = { id: selectedEventId, at: Date.now(), pending: null };
+      }
+    })();
+    lastContextLoad.current = { id: selectedEventId, at: state.at, pending: run };
+    return run;
   }, [user, selectedEventId, apiFetch]);
 
   useEffect(() => {
@@ -243,27 +234,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [user, selectedEventId, refreshEventContext]);
 
-  // Real-time SSE attendance stream
+  // Live numbers: refresh every 60 s while the tab is visible.
   useEffect(() => {
     if (!user || !selectedEventId) return;
-    const es = new EventSource(`/api/events/${selectedEventId}/stream`);
-    es.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'stats' && msg.stats) {
-          setLiveStats(msg.stats);
-        }
-      } catch {
-        // ignore keepalive parse
-      }
-    };
-    return () => {
-      es.close();
-    };
-  }, [user, selectedEventId]);
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible') refreshEventContext();
+    }, 60_000);
+    return () => clearInterval(timer);
+  }, [user, selectedEventId, refreshEventContext]);
 
   const setAuthSession = useCallback((u: AuthUser, token?: string) => {
-    if (token) tokenRef.current = token;
+    void token;
     setUser(u);
   }, []);
 
@@ -273,7 +254,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         method: 'POST',
         body: JSON.stringify({ email, password }),
       });
-      tokenRef.current = res.token;
       setUser(res.user);
     },
     [apiFetch]
@@ -285,7 +265,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // ignore
     }
-    tokenRef.current = null;
     setUser(null);
   }, [apiFetch]);
 

@@ -3,6 +3,7 @@ import { jsPDF } from 'jspdf';
 import { ArrowLeft, CalendarDays, Check, Download, FileDown, LoaderCircle, LogOut, MapPin, ShieldCheck, Ticket } from 'lucide-react';
 import { InvitationTemplate, generateSingleInvitationPng } from '../lib/invitationRenderer';
 import { fallbackInviteTemplate, toPassPayload } from '../lib/inviteDesign';
+import { request } from '../firebase/api';
 
 type Lang = 'ka' | 'en';
 type Availability = 'open' | 'paused' | 'closed' | 'full' | 'not_started' | 'ended' | 'disabled';
@@ -57,6 +58,7 @@ const ERRORS: Record<string, { ka: string; en: string }> = {
   REGISTRATION_NOT_STARTED: { ka: 'რეგისტრაცია ჯერ არ დაწყებულა.', en: 'Registration has not started yet.' },
   REGISTRATION_ENDED: { ka: 'რეგისტრაციის ვადა ამოიწურა.', en: 'The registration deadline has passed.' },
   NOT_REGISTERED: { ka: 'ამ ნომერზე მოსაწვევი არ არის რეგისტრირებული.', en: 'No invitations are registered for this number.' },
+  TRY_AGAIN: { ka: 'სცადეთ ხელახლა.', en: 'Please try again.' },
   ALREADY_REGISTERED_UNVERIFIED: { ka: 'ეს ნომერი უკვე რეგისტრირებულია. გახსენით ლინკი იმ მოწყობილობაზე, სადაც დარეგისტრირდით, ან დაუკავშირდით ორგანიზატორს.', en: 'This number is already registered. Open the link on the device you registered with, or contact the organizer.' },
   SESSION_EXPIRED: { ka: 'გთხოვთ, ნომერი თავიდან დაადასტუროთ.', en: 'Please verify your phone number again.' },
 };
@@ -71,17 +73,14 @@ class ApiError extends Error {
   }
 }
 
-async function call<T>(path: string, init: RequestInit & { session?: string } = {}): Promise<T> {
-  const res = await fetch(`/api/public/invite/${path}`, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init.session ? { Authorization: `Bearer ${init.session}` } : {}),
-    },
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(data.error || 'Error', data.code || 'ERROR', data);
-  return data as T;
+async function call<T>(path: string, init: { method?: string; body?: string; session?: string } = {}): Promise<T> {
+  try {
+    const body = init.body ? JSON.parse(init.body) : init.session ? { session: init.session } : undefined;
+    return await request<T>(init.method || 'GET', `/public/invite/${path}`, body);
+  } catch (err) {
+    const e = err as { message?: string; code?: string; details?: Record<string, any> };
+    throw new ApiError(e.message || 'Error', e.code || 'ERROR', e.details || {});
+  }
 }
 
 function formatDate(iso: string, lang: Lang) {
@@ -227,7 +226,13 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
       });
       if (res.step === 'done') {
         localStorage.setItem(storageKey, res.sessionToken);
-        setNotice(L('მოსაწვევები მზადაა.', 'Your invitations are ready.'));
+        if (res.result?.alreadyRegistered) {
+          setNotice(L('ამ ღონისძიებაზე უკვე გაქვთ მოსაწვევი. აქ არის თქვენი არსებული მოსაწვევები.', 'You already have an invitation for this event. Here are your existing passes.'));
+        } else if (res.result?.preassigned) {
+          setNotice(L('ორგანიზატორმა თქვენთვის მოსაწვევები უკვე მოამზადა.', 'The organizer has already prepared invitations for you.'));
+        } else {
+          setNotice(L('მოსაწვევები წარმატებით შეიქმნა.', 'Your invitations have been created.'));
+        }
         await loadPasses(res.sessionToken);
         return;
       }

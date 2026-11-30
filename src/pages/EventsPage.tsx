@@ -249,7 +249,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
           >
             <div className="h-40 bg-slate-900 relative">
               <img
-                src={ev.cover_image_url || '/src/assets/images/event_summer_festival_1794512419707.jpg'}
+                src={ev.cover_image_url || 'assets/images/event_summer_festival_1794512419707.jpg'}
                 alt={ev.name}
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
@@ -359,6 +359,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
               </button>
             </div>
 
+            {aiAvailable && (
             <section className="rounded-2xl border border-violet-200 bg-gradient-to-br from-violet-50 to-indigo-50 p-4 dark:border-violet-900/70 dark:from-violet-950/40 dark:to-indigo-950/30">
               <div className="flex items-start gap-3">
                 <div className="rounded-xl bg-violet-600 p-2 text-white shadow-lg shadow-violet-600/20">
@@ -395,7 +396,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                     <button
                       type="button"
                       onClick={handleAiDraft}
-                      disabled={aiLoading || aiBrief.trim().length < 10 || aiAvailable === false}
+                      disabled={aiLoading || aiBrief.trim().length < 10}
                       className="btn-primary self-stretch sm:self-end"
                     >
                       {aiLoading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
@@ -405,6 +406,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                 </div>
               </div>
             </section>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="sm:col-span-2">

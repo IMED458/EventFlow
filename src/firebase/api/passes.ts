@@ -1,0 +1,305 @@
+import QRCode from 'qrcode';
+import { WriteBatch, limit, where } from 'firebase/firestore';
+import { requirePerm } from '../session';
+import { invalidateStats } from '../stats';
+import { C, Row, auditOp, byEvent, commitInChunks, getMany, getRow, listRows, ref } from '../store';
+import { ApiError, genId, newQrToken, nowIso, searchTokens, sha256Hex } from '../util';
+import { assertEventAccess, presetTemplateOps } from './events';
+import { issuePasses, newPassDoc } from './guests';
+
+export const qrDataUrl = (token: string, width = 512) =>
+  QRCode.toDataURL(token, { errorCorrectionLevel: 'H', margin: 2, width, color: { dark: '#000000', light: '#FFFFFF' } });
+
+/** Shape the old SQL joins returned (`p.*` + names) so rendering code keeps working. */
+async function decoratePasses(rows: Row[]) {
+  const [cats, guests, templates, events] = await Promise.all([
+    getMany(C.categories, rows.map((p) => p.category_id)),
+    getMany(C.guests, rows.map((p) => p.guest_id)),
+    getMany(C.templates, rows.map((p) => p.template_id)),
+    getMany(C.events, rows.map((p) => p.event_id)),
+  ]);
+  return rows.map((p) => {
+    const ev = events.get(p.event_id);
+    const { qr_token: _t, qr_hash: _h, ...rest } = p;
+    return {
+      ...rest,
+      allow_reentry: p.allow_reentry ? 1 : 0,
+      category_name: cats.get(p.category_id)?.name || '',
+      category_color: cats.get(p.category_id)?.color || '#4F46E5',
+      guest_name: guests.get(p.guest_id)?.full_name || p.holder_name || null,
+      guest_company: guests.get(p.guest_id)?.company || null,
+      template_name: templates.get(p.template_id)?.name || null,
+      event_name: ev?.name || '',
+      start_at: ev?.start_at || '',
+      venue_name: ev?.venue_name || '',
+      has_qr: p.status === 'active' ? 1 : 0,
+    };
+  });
+}
+
+export async function listPasses(eventId: string) {
+  const u = await requirePerm('pass:view');
+  await assertEventAccess(u, eventId);
+  const rows = (await byEvent(C.passes, eventId, limit(1500)))
+    .sort((a, b) => String(b.issued_at).localeCompare(String(a.issued_at)))
+    .slice(0, 500);
+  return { passes: await decoratePasses(rows) };
+}
+
+export async function issueBatch(eventId: string, body: Row) {
+  const u = await requirePerm('pass:issue');
+  await assertEventAccess(u, eventId);
+  const qty = Math.floor(Number(body.quantity));
+  if (!body.categoryId || !(qty >= 1 && qty <= 2000)) throw new ApiError(400, 'VALIDATION', 'არასწორი ბილეთების პარტიის პარამეტრები');
+  const guestIds: string[] = Array.isArray(body.guestIds) ? body.guestIds : [];
+  const guests = await getMany(C.guests, guestIds);
+  const created = await issuePasses(eventId, String(body.categoryId), qty, async (cat, i) => {
+    const gid = guestIds[i] || null;
+    return newPassDoc({
+      eventId, categoryId: cat.id, guestId: gid, holderName: gid ? String(guests.get(gid)?.full_name || '') : '',
+      passType: String(body.passType || 'unnamed_ticket'), allowed: Math.max(1, Number(body.allowedAdmissionsPerPass || 1)),
+      allowReentry: Number(cat.allow_reentry) === 1, templateId: body.templateId !== undefined ? body.templateId : cat.template_id ?? null,
+      issuedBy: u.id, notes: body.notes,
+    });
+  }, u.id);
+  await commitInChunks([auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'PASS_BATCH_ISSUED', targetType: 'ticket_category', targetId: String(body.categoryId), after: { quantity: qty, passType: body.passType } })]);
+  return { allocationId: genId('alloc'), issuedCount: created.length, passes: created.map((p) => ({ id: p.id, ticketNumber: p.ticket_number, guestId: p.guest_id })) };
+}
+
+/** 1..100 passes for one recipient (or unnamed), returned with QR images ready to render. */
+export async function issueBundle(eventId: string, body: Row) {
+  const u = await requirePerm('pass:issue');
+  await assertEventAccess(u, eventId);
+  const qty = Math.floor(Number(body.quantity));
+  if (!body.categoryId || !(qty >= 1 && qty <= 500)) throw new ApiError(400, 'VALIDATION', 'არასწორი ბილეთების პარამეტრები');
+  const name = String(body.recipientName || '').trim();
+  const cat = await getRow(C.categories, String(body.categoryId));
+  if (!cat || cat.event_id !== eventId) throw new ApiError(404, 'CATEGORY_NOT_FOUND', 'ბილეთის კატეგორია ვერ მოიძებნა');
+
+  let guestId: string | null = null;
+  let guestRecord: Row | null = null;
+  if (name) {
+    const parts = name.split(/\s+/);
+    const isVip = body.isVip ?? String(cat.name).toLowerCase().includes('vip');
+    const lists = await byEvent(C.guestLists, eventId);
+    let listId = body.guestListId || (isVip ? lists.find((l) => /vip/i.test(l.name)) : lists.find((l) => /main/i.test(l.name)))?.id || lists[0]?.id || null;
+    const ops: Array<(b: WriteBatch) => void> = [];
+    if (!listId) {
+      listId = genId('gl');
+      const lid = listId;
+      ops.push((b) => b.set(ref(C.guestLists, lid), { event_id: eventId, name: 'Main Guest List', description: 'ძირითადი სია', default_category_id: cat.id, created_at: nowIso() }));
+    }
+    guestId = genId('gst');
+    guestRecord = {
+      org_id: u.organizationId, event_id: eventId, first_name: parts[0], last_name: parts.slice(1).join(' '), full_name: name,
+      normalized_search: name.toLowerCase(), search_tokens: searchTokens(name, body.recipientPhone), phone: String(body.recipientPhone || ''),
+      email: '', company: '', notes: String(body.notes || ''), is_vip: isVip ? 1 : 0, guest_list_id: listId, category_id: cat.id,
+      allowed_attendees: qty, created_at: nowIso(), updated_at: nowIso(),
+    };
+    const gid = guestId;
+    const rec = guestRecord;
+    ops.push((b) => b.set(ref(C.guests, gid), rec));
+    await commitInChunks(ops);
+  }
+
+  const group = body.issueMode === 'group';
+  let created: Row[];
+  try {
+    created = await issuePasses(eventId, cat.id, group ? 1 : qty, async (c) =>
+      newPassDoc({
+        eventId, categoryId: c.id, guestId, holderName: name, passType: group ? 'group_invitation' : name ? 'named_invitation' : 'unnamed_ticket',
+        allowed: group ? qty : 1, allowReentry: Number(c.allow_reentry) === 1,
+        templateId: body.templateId !== undefined ? body.templateId : c.template_id ?? null, issuedBy: u.id, notes: body.notes,
+      }), u.id);
+  } catch (err) {
+    if (guestId) await commitInChunks([(b) => b.delete(ref(C.guests, guestId!))]);
+    throw err;
+  }
+  const decorated = await decoratePasses(created);
+  const items = await Promise.all(
+    decorated.map(async (p, i) => ({ pass: p, qrToken: created[i].qr_token, qrDataUrl: await qrDataUrl(String(created[i].qr_token), 440) }))
+  );
+  await commitInChunks([auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'PASS_BUNDLE_ISSUED', targetType: 'ticket_category', targetId: cat.id, after: { quantity: qty, name } })]);
+  return { guest: guestRecord ? { id: guestId, ...guestRecord } : null, issuedCount: items.length, items };
+}
+
+async function loadPass(eventId: string, passId: string) {
+  const p = await getRow(C.passes, passId);
+  if (!p || p.event_id !== eventId) throw new ApiError(404, 'PASS_NOT_FOUND', 'ბილეთი ვერ მოიძებნა');
+  return p;
+}
+
+export async function revokePass(eventId: string, passId: string, body: Row) {
+  const u = await requirePerm('pass:revoke');
+  await assertEventAccess(u, eventId);
+  const p = await loadPass(eventId, passId);
+  await commitInChunks([
+    (b) => b.update(ref(C.passes, passId), { status: 'revoked', revoked_at: nowIso(), revoked_reason: String(body?.reason || 'გაუქმებულია'), revoked_by: u.id }),
+    auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'PASS_REVOKED', targetType: 'pass', targetId: passId, before: { status: p.status }, after: { status: 'revoked' } }),
+  ]);
+  invalidateStats(eventId);
+  return { ok: true };
+}
+
+/** Re-activates a pass with a NEW QR code — any old printout stops working. */
+export async function reissuePass(eventId: string, passId: string) {
+  const u = await requirePerm('pass:issue');
+  await assertEventAccess(u, eventId);
+  const p = await loadPass(eventId, passId);
+  const token = newQrToken();
+  const hash = await sha256Hex(token);
+  await commitInChunks([
+    (b) => b.update(ref(C.passes, passId), { status: 'active', revoked_at: null, revoked_reason: null, revoked_by: null, qr_token: token, qr_hash: hash }),
+    auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'PASS_QR_REISSUED', targetType: 'pass', targetId: passId }),
+  ]);
+  invalidateStats(eventId);
+  return { ok: true, ticketNumber: String(p.ticket_number) };
+}
+
+export async function assignGuest(eventId: string, passId: string, body: Row) {
+  const u = await requirePerm('pass:issue');
+  await assertEventAccess(u, eventId);
+  await loadPass(eventId, passId);
+  const g = await getRow(C.guests, String(body.guestId || ''));
+  if (!g || g.event_id !== eventId) throw new ApiError(400, 'VALIDATION', 'მიუთითეთ სტუმარი');
+  await commitInChunks([
+    (b) => b.update(ref(C.passes, passId), { guest_id: g.id, holder_name: g.full_name }),
+    auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'PASS_ASSIGNED_TO_GUEST', targetType: 'pass', targetId: passId, after: { guestId: g.id } }),
+  ]);
+  return { ok: true };
+}
+
+export async function passQr(eventId: string, passId: string) {
+  const u = await requirePerm('pass:issue');
+  await assertEventAccess(u, eventId);
+  const p = await loadPass(eventId, passId);
+  if (p.status !== 'active' || !p.qr_token) throw new ApiError(404, 'NO_QR', 'აქტიური QR კოდი ვერ მოიძებნა');
+  const [decorated] = await decoratePasses([p]);
+  return { pass: decorated, qrToken: p.qr_token, qrDataUrl: await qrDataUrl(String(p.qr_token)) };
+}
+
+export async function bulkQr(eventId: string, body: Row) {
+  const u = await requirePerm('pass:issue');
+  await assertEventAccess(u, eventId);
+  const ids: string[] = Array.isArray(body.passIds) ? body.passIds.slice(0, 500) : [];
+  if (ids.length === 0) throw new ApiError(400, 'VALIDATION', 'აირჩიეთ ბილეთები');
+  const map = await getMany(C.passes, ids);
+  const rows = ids.map((id) => map.get(id)).filter((p): p is Row => Boolean(p && p.event_id === eventId && p.status === 'active' && p.qr_token));
+  const decorated = await decoratePasses(rows);
+  const items = await Promise.all(decorated.map(async (p, i) => ({ pass: p, qrDataUrl: await qrDataUrl(String(rows[i].qr_token), 420) })));
+  return { items };
+}
+
+// ── designs ───────────────────────────────────────────────────────────────
+
+function elementsFromBody(elements: Row[] = []) {
+  return elements.map((el, idx) => ({
+    id: genId('el'),
+    element_type: el.elementType,
+    placeholder_key: el.placeholderKey || '',
+    text_content: el.textContent || '',
+    x: Number(el.x),
+    y: Number(el.y),
+    width: Number(el.width),
+    height: Number(el.height),
+    font_family: el.fontFamily || 'Plus Jakarta Sans',
+    font_size: Number(el.fontSize || 28),
+    font_weight: String(el.fontWeight || '600'),
+    color: el.color || '#FFFFFF',
+    align: el.align || 'center',
+    z_index: el.zIndex ?? idx + 1,
+  }));
+}
+
+/** Firestore documents are capped at 1 MiB; uploaded artwork is compressed before it gets here. */
+function assertTemplateSize(data: Row) {
+  const size = JSON.stringify(data).length;
+  if (size > 1_000_000) {
+    throw new ApiError(413, 'TOO_LARGE', 'სურათი ძალიან დიდია. ატვირთეთ უფრო მცირე ზომის ფაილი (რეკომენდებულია 2000px-მდე).');
+  }
+}
+
+const sortTemplates = (rows: Row[]) => rows.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+
+export async function listTemplates(eventId: string) {
+  const u = await requirePerm('template:view');
+  await assertEventAccess(u, eventId);
+  return { templates: sortTemplates(await byEvent(C.templates, eventId)) };
+}
+
+export async function createTemplate(eventId: string, body: Row) {
+  const u = await requirePerm('template:manage');
+  await assertEventAccess(u, eventId);
+  if (!body.name) throw new ApiError(400, 'VALIDATION', 'შაბლონის მონაცემები არასწორია');
+  const id = genId('tpl');
+  const data = {
+    org_id: u.organizationId,
+    event_id: eventId,
+    name: String(body.name),
+    orientation: body.orientation || 'portrait',
+    width: Number(body.width || 900),
+    height: Number(body.height || 1200),
+    background_url: String(body.backgroundUrl || ''),
+    background_color: String(body.backgroundColor || '#111827'),
+    created_by: u.id,
+    created_at: nowIso(),
+    updated_at: nowIso(),
+    elements: elementsFromBody(body.elements),
+  };
+  assertTemplateSize(data);
+  await commitInChunks([(b) => b.set(ref(C.templates, id), data)]);
+  return { template: { id, ...data } };
+}
+
+export async function patchTemplate(eventId: string, templateId: string, body: Row) {
+  const u = await requirePerm('template:manage');
+  await assertEventAccess(u, eventId);
+  const t = await getRow(C.templates, templateId);
+  if (!t) throw new ApiError(404, 'NOT_FOUND', 'შაბლონი ვერ მოიძებნა');
+  const update: Row = { updated_at: nowIso() };
+  if (body.name !== undefined) update.name = body.name;
+  if (body.orientation !== undefined) update.orientation = body.orientation;
+  if (body.width !== undefined) update.width = Number(body.width);
+  if (body.height !== undefined) update.height = Number(body.height);
+  if (body.backgroundUrl !== undefined) update.background_url = body.backgroundUrl;
+  if (body.backgroundColor !== undefined) update.background_color = body.backgroundColor;
+  if (body.elements) update.elements = elementsFromBody(body.elements);
+  assertTemplateSize({ ...t, ...update });
+  await commitInChunks([(b) => b.update(ref(C.templates, templateId), update)]);
+  return { template: { ...t, ...update } };
+}
+
+export async function duplicateTemplate(eventId: string, templateId: string) {
+  const u = await requirePerm('template:manage');
+  await assertEventAccess(u, eventId);
+  const t = await getRow(C.templates, templateId);
+  if (!t) throw new ApiError(404, 'NOT_FOUND', 'შაბლონი ვერ მოიძებნა');
+  const id = genId('tpl');
+  const { id: _old, ...rest } = t;
+  await commitInChunks([(b) => b.set(ref(C.templates, id), { ...rest, event_id: eventId, name: `${t.name} (ასლი)`, created_by: u.id, created_at: nowIso(), updated_at: nowIso() })]);
+  return { templateId: id };
+}
+
+export async function restoreDefaultTemplates(eventId: string) {
+  const u = await requirePerm('template:manage');
+  const ev = await assertEventAccess(u, eventId);
+  const existing = await byEvent(C.templates, eventId);
+  const { ops } = presetTemplateOps({
+    orgId: u.organizationId, eventId, eventName: ev.name, venueName: ev.venue_name, startAt: ev.start_at, hasVip: Number(ev.has_vip) !== 0,
+    createdBy: u.id, skipNames: new Set(existing.map((t) => String(t.name))),
+  });
+  await commitInChunks(ops);
+  return { templates: sortTemplates(await byEvent(C.templates, eventId)) };
+}
+
+export async function recordArtifacts(eventId: string, body: Row) {
+  const u = await requirePerm('pass:issue');
+  await assertEventAccess(u, eventId);
+  const ids: string[] = Array.isArray(body.passIds) ? body.passIds : [];
+  await commitInChunks(ids.map((pid) => (b: WriteBatch) => b.set(ref(C.artifacts, genId('art')), {
+    event_id: eventId, pass_id: pid, template_id: body.templateId ?? null, format: body.format, generated_by: u.id, created_at: nowIso(),
+  })));
+  return { ok: true, count: ids.length };
+}
+
+export { listRows, where };
