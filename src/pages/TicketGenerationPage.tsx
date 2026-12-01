@@ -23,6 +23,8 @@ export const TicketGenerationPage: React.FC = () => {
   const [passTotal, setPassTotal] = useState(0);
   // lists come a page at a time: every ticket shown costs a Firestore read
   const [listLimit, setListLimit] = useState(100);
+  // '' all · 'unsent' not downloaded and not shared yet · 'downloaded' · 'shared'
+  const [sent, setSent] = useState<'' | 'unsent' | 'downloaded' | 'shared'>('');
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [sharePass, setSharePass] = useState<Record<string, any> | null>(null);
@@ -51,7 +53,8 @@ export const TicketGenerationPage: React.FC = () => {
       apiFetch<{ templates: InvitationTemplate[] }>(`/events/${selectedEventId}/templates`),
       apiFetch<{ guestLists: Array<Record<string, any>> }>(`/events/${selectedEventId}/guest-lists`),
       apiFetch<{ passes: Array<Record<string, any>>; total: number; hasMore?: boolean }>(
-        batchFilter ? `/events/${selectedEventId}/passes?batchId=${encodeURIComponent(batchFilter)}&limit=300` : `/events/${selectedEventId}/passes?limit=${listLimit}`
+        (batchFilter ? `/events/${selectedEventId}/passes?batchId=${encodeURIComponent(batchFilter)}&limit=300` : `/events/${selectedEventId}/passes?limit=${listLimit}`) +
+          (sent ? `&filter=${sent}` : '')
       ),
     ]);
     setCategories(catRes.categories);
@@ -70,7 +73,7 @@ export const TicketGenerationPage: React.FC = () => {
       categoryId: prev.categoryId || String(catRes.categories.find((c) => c.unlimited)?.id || '__invites__'),
       templateId: prev.templateId || String(tplRes.templates[0]?.id || ''),
     }));
-  }, [selectedEventId, apiFetch, batchFilter, listLimit]);
+  }, [selectedEventId, apiFetch, batchFilter, listLimit, sent]);
 
   useEffect(() => {
     load();
@@ -82,7 +85,7 @@ export const TicketGenerationPage: React.FC = () => {
     setLoadingMore(true);
     try {
       const res = await apiFetch<{ passes: Array<Record<string, any>>; hasMore: boolean }>(
-        `/events/${selectedEventId}/passes?batchId=${encodeURIComponent(batchFilter)}&limit=300&after=${last}`
+        `/events/${selectedEventId}/passes?batchId=${encodeURIComponent(batchFilter)}&limit=300&after=${last}${sent ? `&filter=${sent}` : ''}`
       );
       setPasses((prev) => [...prev, ...res.passes]);
       setHasMore(res.hasMore);
@@ -173,36 +176,49 @@ export const TicketGenerationPage: React.FC = () => {
   };
 
   /** Renders passes on their design and saves them: 1 → PNG, many → ZIP of PNGs. */
-  /** `whole`: these ids are complete batches, so the download is recorded once per batch. */
-  const downloadPasses = async (ids: string[], whole = false) => {
+  /**
+   * Big downloads are saved as several ZIP files of PART tickets each: a phone
+   * cannot hold thousands of ticket images in memory at once. Every ticket of
+   * the selection is downloaded; parts are numbered (e.g. _0001-0250.zip).
+   */
+  const PART = 250;
+  const downloadPasses = async (ids: string[], wholeBatchId = '', numbers?: number[], label = 'tickets') => {
     if (!selectedEventId || ids.length === 0 || downloading) return;
     setDownloading({ done: 0, total: ids.length });
     const controller = new AbortController();
     downloadAbort.current = controller;
+    const pad = (n: number) => String(n).padStart(4, '0');
+    const safeLabel = label.replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 40) || 'tickets';
+    const done: string[] = [];
     try {
-      const items: Array<{ pass: Record<string, any>; qrDataUrl: string }> = [];
-      for (let i = 0; i < ids.length; i += 200) {
+      for (let i = 0; i < ids.length; i += PART) {
         if (controller.signal.aborted) throw new DOMException('Download stopped', 'AbortError');
+        const slice = ids.slice(i, i + PART);
         const part = await apiFetch<{ items: Array<{ pass: Record<string, any>; qrDataUrl: string }> }>(`/events/${selectedEventId}/passes/bulk-qr`, {
           method: 'POST',
-          body: JSON.stringify({ passIds: ids.slice(i, i + 200) }),
+          body: JSON.stringify({ passIds: slice }),
         });
-        items.push(...part.items);
-        setDownloading({ done: Math.min(ids.length, i + 200), total: ids.length * 2 });
+        const first = numbers ? numbers[i] : i + 1;
+        const last = numbers ? numbers[Math.min(ids.length, i + PART) - 1] : Math.min(ids.length, i + PART);
+        await downloadDesignedPasses(
+          part.items,
+          templates,
+          batchForm.templateId || null,
+          (n) => setDownloading({ done: i + n, total: ids.length }),
+          controller.signal,
+          ids.length > PART ? `${safeLabel}_${pad(first)}-${pad(last)}.zip` : `${safeLabel}_${part.items.length}.zip`
+        );
+        done.push(...part.items.map((it) => String(it.pass.id)));
+        // give the browser a moment to start saving before the next file
+        if (i + PART < ids.length) await new Promise((r) => setTimeout(r, 1200));
       }
-      await downloadDesignedPasses(items, templates, batchForm.templateId || null, (done, total) =>
-        setDownloading({ done: total + done, total: total * 2 }),
-        controller.signal
-      );
-      if (whole) {
-        const batchIds = Array.from(new Set(items.map((it) => it.pass.batch_id).filter(Boolean))) as string[];
-        const loose = items.filter((it) => !it.pass.batch_id).map((it) => String(it.pass.id));
-        await markPasses(loose, 'download', undefined, batchIds);
-      } else {
-        await markPasses(items.map((it) => String(it.pass.id)), 'download');
-      }
+      if (ids.length > PART) showToast(lang === 'ka' ? `გადმოწერილია ${done.length} ბილეთი, ${Math.ceil(ids.length / PART)} ZIP ფაილად` : `Downloaded ${done.length} tickets in ${Math.ceil(ids.length / PART)} ZIP files`, 'success');
+      if (wholeBatchId) await markPasses([], 'download', undefined, [wholeBatchId]);
+      else await markPasses(done, 'download');
+      if (sent) await load();
     } catch (err) {
-      if (controller.signal.aborted) showToast(lang === 'ka' ? 'გადმოწერა შეჩერდა' : 'Download stopped', 'info');
+      if (done.length) void markPasses(done, 'download');
+      if (controller.signal.aborted) showToast(lang === 'ka' ? `გადმოწერა შეჩერდა (${done.length} ბილეთი უკვე შენახულია)` : `Download stopped (${done.length} tickets already saved)`, 'info');
       else showToast(err instanceof Error ? err.message : 'Download failed', 'error');
     } finally {
       downloadAbort.current = null;
@@ -228,8 +244,9 @@ export const TicketGenerationPage: React.FC = () => {
     });
 
   const downloadAllActive = async () => {
-    const res = await apiFetch<{ ids: string[] }>(`/events/${selectedEventId}/passes?ids=active`);
-    await downloadPasses(res.ids, true);
+    const res = await apiFetch<{ ids: string[] }>(`/events/${selectedEventId}/passes?ids=active${sent ? `&filter=${sent}` : ''}`);
+    if (!res.ids.length) return showToast(lang === 'ka' ? 'ასეთი ბილეთი აღარ დარჩა' : 'No such tickets left', 'info');
+    await downloadPasses(res.ids, '', undefined, sent === 'unsent' ? 'not_sent' : 'all_tickets');
   };
 
   const handlePreviewQr = async (p: Record<string, any>) => {
@@ -291,10 +308,18 @@ export const TicketGenerationPage: React.FC = () => {
   // the list already holds exactly one batch (all of it) or the newest tickets of the event
   const visiblePasses = passes;
   const numberOf = (p: Record<string, any>, i: number) => (batchFilter && p.batch_index ? Number(p.batch_index) : i + 1);
-  const downloadBatch = async (batchId: string) => {
-    const res = await apiFetch<{ ids: string[] }>(`/events/${selectedEventId}/passes?ids=active&batchId=${encodeURIComponent(batchId)}`);
-    await downloadPasses(res.ids, true);
+  /** A batch, all of it or only numbers from..to (both included). */
+  const downloadBatch = async (batchId: string, from?: number, to?: number) => {
+    const res = await apiFetch<{ ids: string[]; numbers: number[] }>(`/events/${selectedEventId}/passes?ids=active&batchId=${encodeURIComponent(batchId)}${sent ? `&filter=${sent}` : ''}`);
+    const name = batches.find((b) => b.id === batchId)?.name || lastBatch?.name || 'batch';
+    const lo = from && from > 0 ? from : 1;
+    const hi = to && to > 0 ? to : Number.MAX_SAFE_INTEGER;
+    const keep = res.ids.map((id, i) => ({ id, n: res.numbers[i] })).filter((x) => x.n >= lo && x.n <= hi);
+    if (!keep.length) return showToast(lang === 'ka' ? 'ამ დიაპაზონში ბილეთი არ არის' : 'No tickets in this range', 'error');
+    const whole = !sent && keep.length === res.ids.length;
+    await downloadPasses(keep.map((x) => x.id), whole ? batchId : '', keep.map((x) => x.n), name);
   };
+  const [range, setRange] = useState({ from: '', to: '' });
 
   const selectedCat = categories.find((c) => c.id === batchForm.categoryId);
   const unlimitedSelected = batchForm.categoryId === '__invites__' || Boolean(selectedCat?.unlimited);
@@ -429,7 +454,7 @@ export const TicketGenerationPage: React.FC = () => {
               <span className="text-sm font-semibold text-emerald-800 dark:text-emerald-300">
                 {lang === 'ka' ? `„${lastBatch.name}“ — შეიქმნა ${lastBatch.label} ბილეთი, თითოეულს თავისი QR კოდი აქვს. ცხრილში მწვანედ ჩანს.` : `“${lastBatch.name}” — ${lastBatch.label} tickets created, each with its own QR. Highlighted in green below.`}
               </span>
-              <button type="button" disabled={Boolean(downloading)} onClick={() => downloadPasses(lastBatch.ids, true)} className="btn-primary min-h-10">
+              <button type="button" disabled={Boolean(downloading)} onClick={() => downloadBatch(lastBatch.batchId)} className="btn-primary min-h-10">
                 <ImageDown className="h-4 w-4" />
                 {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : lang === 'ka' ? 'ყველას გადმოწერა (PNG)' : 'Download all (PNG)'}
               </button>
@@ -444,12 +469,12 @@ export const TicketGenerationPage: React.FC = () => {
           <h3 className="text-sm font-semibold">
             {lang === 'ka' ? 'გაცემული ბილეთები და QR საშვები' : 'Issued Passes & QR Credentials'} ({passTotal})
           </h3>
-          {passes.length > 0 && (
+          {(passes.length > 0 || sent) && (
           <div className="flex flex-wrap gap-2">
           {batches.length > 0 && (
             <select
               value={batchFilter}
-              onChange={(e) => { setBatchFilter(e.target.value); setListLimit(100); }}
+              onChange={(e) => { setBatchFilter(e.target.value); setListLimit(100); setRange({ from: '', to: '' }); }}
               aria-label={lang === 'ka' ? 'პარტია' : 'Batch'}
               className="min-h-9 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold dark:border-slate-700 dark:bg-slate-900"
             >
@@ -459,11 +484,51 @@ export const TicketGenerationPage: React.FC = () => {
               ))}
             </select>
           )}
+          <select
+            value={sent}
+            onChange={(e) => { setSent(e.target.value as typeof sent); setListLimit(100); setRange({ from: '', to: '' }); }}
+            aria-label={lang === 'ka' ? 'გაგზავნის სტატუსი' : 'Sent status'}
+            className={`min-h-9 rounded-xl border px-3 text-xs font-semibold dark:bg-slate-900 ${sent ? 'border-teal-400 bg-teal-50 text-teal-800 dark:border-teal-700 dark:text-teal-300' : 'border-slate-200 bg-white dark:border-slate-700'}`}
+          >
+            <option value="">{lang === 'ka' ? 'ყველა სტატუსი' : 'Any status'}</option>
+            <option value="unsent">{lang === 'ka' ? 'გადმოუწერელი და გაუზიარებელი' : 'Not downloaded or shared'}</option>
+            <option value="downloaded">{lang === 'ka' ? 'გადმოწერილი' : 'Downloaded'}</option>
+            <option value="shared">{lang === 'ka' ? 'გაზიარებული' : 'Shared'}</option>
+          </select>
           {batchFilter && can('pass:issue') && (
-            <button type="button" disabled={Boolean(downloading)} onClick={() => downloadBatch(batchFilter)} className="btn-primary min-h-9 px-3 text-xs">
-              <ImageDown className="h-3.5 w-3.5" />
-              {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : lang === 'ka' ? 'პარტიის ყველა ბილეთის გადმოწერა' : 'Download whole batch'}
-            </button>
+            <>
+              <button type="button" disabled={Boolean(downloading)} onClick={() => downloadBatch(batchFilter)} className="btn-primary min-h-9 px-3 text-xs">
+                <ImageDown className="h-3.5 w-3.5" />
+                {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : sent === 'unsent' ? (lang === 'ka' ? `გადმოუწერელი და გაუზიარებელი — გადმოწერა (${passTotal})` : `Download not sent yet (${passTotal})`) : lang === 'ka' ? `პარტიის ყველა ბილეთის გადმოწერა (${passTotal})` : `Download whole batch (${passTotal})`}
+              </button>
+              <div className="flex items-center gap-1 rounded-xl border border-slate-200 px-2 dark:border-slate-700">
+                <span className="text-xs font-semibold text-slate-500">№</span>
+                <input
+                  type="number" inputMode="numeric" min={1} max={passTotal || undefined}
+                  value={range.from} placeholder="1"
+                  onChange={(e) => setRange((r) => ({ ...r, from: e.target.value }))}
+                  aria-label={lang === 'ka' ? 'დან' : 'From'}
+                  className="h-9 w-16 bg-transparent text-center text-sm outline-none"
+                />
+                <span className="text-xs text-slate-400">–</span>
+                <input
+                  type="number" inputMode="numeric" min={1} max={passTotal || undefined}
+                  value={range.to} placeholder={String(passTotal || '')}
+                  onChange={(e) => setRange((r) => ({ ...r, to: e.target.value }))}
+                  aria-label={lang === 'ka' ? 'მდე' : 'To'}
+                  className="h-9 w-16 bg-transparent text-center text-sm outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={Boolean(downloading)}
+                  onClick={() => downloadBatch(batchFilter, Number(range.from) || 1, Number(range.to) || passTotal)}
+                  className="btn-secondary min-h-8 px-2 text-xs"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  {lang === 'ka' ? 'გადმოწერა' : 'Download'}
+                </button>
+              </div>
+            </>
           )}
           {can('pass:revoke') && (
             <button type="button" onClick={deleteAll} className="btn-secondary min-h-9 px-3 text-xs text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40">
@@ -474,7 +539,7 @@ export const TicketGenerationPage: React.FC = () => {
           {can('pass:issue') && (
             <button type="button" disabled={Boolean(downloading)} onClick={downloadAllActive} className="btn-secondary min-h-9 px-3 text-xs">
               <Download className="h-3.5 w-3.5" />
-              {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : lang === 'ka' ? 'ყველა აქტიურის გადმოწერა (PNG)' : 'Download all active (PNG)'}
+              {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : sent === 'unsent' ? (lang === 'ka' ? 'ყველა გადმოუწერელის გადმოწერა (PNG)' : 'Download all not sent (PNG)') : lang === 'ka' ? 'ყველა აქტიურის გადმოწერა (PNG)' : 'Download all active (PNG)'}
             </button>
           )}
           </div>

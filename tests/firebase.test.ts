@@ -368,13 +368,34 @@ test('3500-ticket batch: real count, full list numbered 1..3500', async () => {
   assert.equal(all.passes.length, 100);
 
   // whole-batch download: one write on the batch, every ticket shows as downloaded
-  const ids = (await call('GET', `/events/${eventId}/passes?ids=active&batchId=${big.batchId}`)).ids;
+  const active = await call('GET', `/events/${eventId}/passes?ids=active&batchId=${big.batchId}`);
+  const ids = active.ids;
+  // every ticket of the batch, in 1..N order, with its number (used for "download № from–to")
+  assert.equal(ids.length, 3500);
+  assert.deepEqual(active.numbers, Array.from({ length: 3500 }, (_, i) => i + 1));
   assert.equal((await call('POST', `/events/${eventId}/passes/bulk-qr`, { passIds: ids.slice(0, 5) })).items.length, 5);
   const mark = await call('POST', `/events/${eventId}/passes/mark`, { passIds: [], batchIds: [big.batchId], action: 'download' });
   assert.equal(mark.batches, 1);
   const after = await call('GET', `/events/${eventId}/passes?batchId=${big.batchId}&limit=20&after=3480`);
   assert.equal(after.passes.length, 20);
   assert.ok(after.passes.every((p: any) => p.downloaded_at));
+
+  // "not downloaded / not shared" filter: list and download only those
+  const ev2 = (await call('POST', '/events', { name: 'Filter Event', venueName: 'Hall', startAt: '2030-07-01T19:00', endAt: '2030-07-02T01:00', totalCapacity: 100, hasVip: false })).event.id;
+  const small = await call('POST', `/events/${ev2}/passes/batch`, { categoryId: '__invites__', quantity: 10, batchName: 'Small' });
+  const sIds = (await call('GET', `/events/${ev2}/passes?ids=active&batchId=${small.batchId}`)).ids;
+  await call('POST', `/events/${ev2}/passes/mark`, { passIds: sIds.slice(0, 3), action: 'download' });
+  await call('POST', `/events/${ev2}/passes/mark`, { passIds: [sIds[3]], action: 'share', via: 'whatsapp' });
+  const unsent = await call('GET', `/events/${ev2}/passes?batchId=${small.batchId}&filter=unsent`);
+  assert.equal(unsent.total, 6);
+  assert.deepEqual(unsent.passes.map((p: any) => p.batch_index), [5, 6, 7, 8, 9, 10]);
+  const unsentIds = await call('GET', `/events/${ev2}/passes?ids=active&batchId=${small.batchId}&filter=unsent`);
+  assert.deepEqual(unsentIds.numbers, [5, 6, 7, 8, 9, 10]);
+  assert.equal((await call('GET', `/events/${ev2}/passes?batchId=${small.batchId}&filter=downloaded`)).total, 3);
+  assert.equal((await call('GET', `/events/${ev2}/passes?filter=shared`)).total, 1);
+  // whole-batch download → nothing left unsent
+  await call('POST', `/events/${ev2}/passes/mark`, { passIds: [], batchIds: [small.batchId], action: 'download' });
+  assert.equal((await call('GET', `/events/${ev2}/passes?ids=active&filter=unsent`)).ids.length, 0);
 
   // scanner's recent list reads only what it shows
   const recent = await call('GET', `/events/${eventId}/checkin/logs?recent=8`);

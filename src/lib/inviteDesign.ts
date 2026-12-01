@@ -48,13 +48,15 @@ export function toPassPayload(
 /**
  * Renders passes on their designs and downloads them as images:
  * one pass → a PNG file, several → a ZIP of PNGs (one file per ticket).
+ * `zipName` names the ZIP (big downloads are saved as several parts).
  */
 export async function downloadDesignedPasses(
   items: Array<{ pass: Record<string, any>; qrDataUrl: string }>,
   templates: InvitationTemplate[],
   fallbackTemplateId: string | null,
   onProgress?: (done: number, total: number) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  zipName?: string
 ) {
   const stopIfAborted = () => {
     if (signal?.aborted) throw new DOMException('Download stopped', 'AbortError');
@@ -101,7 +103,7 @@ export async function downloadDesignedPasses(
   const blob = await zip.generateAsync({ type: 'blob' });
   stopIfAborted();
   const url = URL.createObjectURL(blob);
-  save(url, `tickets_${items.length}.zip`);
+  save(url, zipName || `tickets_${items.length}.zip`);
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 

@@ -51,6 +51,22 @@ async function decoratePasses(rows: Row[]) {
   });
 }
 
+/** Sent = downloaded or shared (a whole-batch download counts for every ticket of the batch). */
+type SentFilter = 'unsent' | 'downloaded' | 'shared' | '';
+async function applySentFilter(rows: Row[], filter: SentFilter): Promise<Row[]> {
+  if (!filter) return rows;
+  const batches = await getMany(C.batches, rows.map((r) => r.batch_id));
+  const downloaded = (r: Row) => Boolean(r.downloaded_at || batches.get(r.batch_id)?.downloaded_at);
+  const shared = (r: Row) => Boolean(r.shared_at);
+  if (filter === 'downloaded') return rows.filter(downloaded);
+  if (filter === 'shared') return rows.filter(shared);
+  return rows.filter((r) => !downloaded(r) && !shared(r));
+}
+const sentFilter = (params?: URLSearchParams): SentFilter => {
+  const f = String(params?.get('filter') || '');
+  return f === 'unsent' || f === 'downloaded' || f === 'shared' ? f : '';
+};
+
 export async function listPasses(eventId: string, params?: URLSearchParams) {
   const u = await requirePerm('pass:view');
   await assertEventAccess(u, eventId);
@@ -59,9 +75,33 @@ export async function listPasses(eventId: string, params?: URLSearchParams) {
     const cons = [where('status', '==', 'active')];
     if (params.get('categoryId')) cons.push(where('category_id', '==', String(params.get('categoryId'))));
     if (params.get('batchId')) cons.push(where('batch_id', '==', String(params.get('batchId'))));
-    const rows = await byEvent(C.passes, eventId, ...cons);
+    const rows = await applySentFilter(await byEvent(C.passes, eventId, ...cons), sentFilter(params));
     remember(rows);
+    // a batch comes in its 1..N order, with each ticket's number
+    if (params.get('batchId')) {
+      rows.sort((a, b) => Number(a.batch_index || 0) - Number(b.batch_index || 0));
+      return { ids: rows.map((r) => r.id), numbers: rows.map((r) => Number(r.batch_index || 0)) };
+    }
     return { ids: rows.sort((a, b) => String(a.ticket_number).localeCompare(String(b.ticket_number))).map((r) => r.id) };
+  }
+  // filtered by downloaded / shared: read the batch (or event) once, filter, then page
+  const filter = sentFilter(params);
+  if (filter) {
+    const batchId = params?.get('batchId') ? String(params.get('batchId')) : '';
+    let rows = batchId
+      ? (await listRows(C.passes, where('batch_id', '==', batchId))).filter((r) => r.event_id === eventId).sort((a, b) => Number(a.batch_index || 0) - Number(b.batch_index || 0))
+      : (await byEvent(C.passes, eventId)).sort((a, b) => String(b.issued_at || '').localeCompare(String(a.issued_at || '')));
+    rows = await applySentFilter(rows, filter);
+    const total = rows.length;
+    if (batchId) {
+      const max = Math.min(1000, Math.max(20, Number(params?.get('limit') || 300)));
+      const after = Number(params?.get('after') || 0);
+      const page = rows.filter((r) => Number(r.batch_index || 0) > after).slice(0, max);
+      const last = Number(page[page.length - 1]?.batch_index || 0);
+      return { passes: await decoratePasses(page), total, hasMore: rows.some((r) => Number(r.batch_index || 0) > last) && page.length === max };
+    }
+    const max = Math.min(5000, Math.max(50, Number(params?.get('limit') || 100)));
+    return { passes: await decoratePasses(rows.slice(0, max)), total };
   }
   // one batch: its tickets in their 1..N order, one page at a time (?after=<last number>)
   if (params?.get('batchId')) {
