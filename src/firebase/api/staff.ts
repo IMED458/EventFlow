@@ -1,6 +1,6 @@
-import { where } from 'firebase/firestore';
+import { where } from '../fs';
 import { RoleCode } from '../../lib/domain';
-import { changeOwnPassword, createStaffAccount, invalidateSession, requirePerm, requireUser, sendReset } from '../session';
+import { changeOwnPassword, createStaffAccount, invalidateSession, requirePerm, requireUser, setStaffPassword } from '../session';
 import { C, Row, auditOp, byEvent, commitInChunks, getMany, getRow, listRows, ref } from '../store';
 import { ApiError, nowIso } from '../util';
 import { assertEventAccess } from './events';
@@ -96,14 +96,15 @@ export async function inviteStaff(body: Row) {
   let restored = false;
   const tomb = await getRow('deletedMembers', email);
   if (tomb?.uid) {
-    // the login still exists in Firebase Auth: give it access again; the person sets a password via e-mail
+    // the login still exists: give it access again with the password entered now
     uid = String(tomb.uid);
     restored = true;
+    await setStaffPassword(uid, String(body.password));
   } else {
     uid = await createStaffAccount(email, String(body.password));
   }
   const ops = [
-    (b: import('firebase/firestore').WriteBatch) => b.set(ref(C.members, uid), {
+    (b: import('../fs').WriteBatch) => b.set(ref(C.members, uid), {
       email,
       full_name: String(body.fullName).trim(),
       phone: String(body.phone || ''),
@@ -131,7 +132,6 @@ export async function inviteStaff(body: Row) {
   ops.push(auditOp({ orgId: u.organizationId, eventId: body.eventId ?? null, actorId: u.id, action: 'STAFF_INVITED', targetType: 'user', targetId: uid, after: { email, roleCode } }));
   if (restored) ops.push((b) => b.delete(ref('deletedMembers', email)));
   await commitInChunks(ops);
-  if (restored) await sendReset(email);
   return { id: uid, restored };
 }
 
@@ -213,15 +213,19 @@ export async function resetStaffPassword(userId: string) {
   const u = await requirePerm('staff:manage');
   const m = await getRow(C.members, userId);
   if (!m || m.org_id !== u.organizationId) throw new ApiError(404, 'NOT_FOUND', 'თანამშრომელი ვერ მოიძებნა');
-  await sendReset(String(m.email));
-  await commitInChunks([auditOp({ orgId: u.organizationId, actorId: u.id, action: 'STAFF_PASSWORD_RESET_SENT', targetType: 'user', targetId: userId })]);
-  return { ok: true, email: m.email };
+  // no e-mail service: a new temporary password is set and shown to the organiser
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789';
+  const bytes = new Uint8Array(10);
+  crypto.getRandomValues(bytes);
+  const tempPassword = Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
+  await setStaffPassword(userId, tempPassword);
+  await commitInChunks([auditOp({ orgId: u.organizationId, actorId: u.id, action: 'STAFF_PASSWORD_RESET', targetType: 'user', targetId: userId })]);
+  return { ok: true, email: m.email, tempPassword };
 }
 
 /**
  * Removes a staff member: their access is gone immediately (no member record =
- * no login into EventFlow). The Firebase Auth login itself can only be deleted
- * from the Firebase Console; a tombstone lets the same e-mail be re-added later.
+ * no login into EventFlow). A tombstone lets the same e-mail be re-added later.
  */
 export async function deleteStaff(userId: string) {
   const u = await requirePerm('staff:manage');
@@ -231,7 +235,7 @@ export async function deleteStaff(userId: string) {
   if (m.role_code === 'super_admin' && u.orgRoleCode !== 'super_admin') throw new ApiError(403, 'FORBIDDEN', 'სუპერ ადმინს მხოლოდ სუპერ ადმინი შლის');
   const assignments = await listRows(C.eventStaff, where('user_id', '==', userId));
   await commitInChunks([
-    ...assignments.map((a) => (b: import('firebase/firestore').WriteBatch) => b.delete(ref(C.eventStaff, a.id))),
+    ...assignments.map((a) => (b: import('../fs').WriteBatch) => b.delete(ref(C.eventStaff, a.id))),
     (b) => b.set(ref('deletedMembers', String(m.email).toLowerCase()), { uid: userId, email: m.email, full_name: m.full_name, org_id: m.org_id, deleted_at: nowIso(), deleted_by: u.id }),
     (b) => b.delete(ref(C.members, userId)),
     auditOp({ orgId: u.organizationId, actorId: u.id, action: 'STAFF_DELETED', targetType: 'user', targetId: userId, before: { email: m.email, role: m.role_code } }),

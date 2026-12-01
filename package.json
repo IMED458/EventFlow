@@ -5,13 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "vite --port 3000",
-    "dev:emulator": "VITE_USE_EMULATOR=1 vite --port 3000",
     "build": "vite build",
     "preview": "vite preview --port 3000",
     "lint": "tsc --noEmit",
-    "test": "firebase emulators:exec --only firestore,auth --project demo-eventflow 'tsx --test --test-force-exit --test-concurrency=1 tests/firebase.test.ts tests/domain.test.ts'",
-    "deploy:rules": "firebase deploy --only firestore:rules,firestore:indexes --project eventflow-a20f5",
-    "legacy:server": "tsx server.ts"
+    "test": "node scripts/test-worker.mjs",
+    "legacy:server": "tsx server.ts",
+    "dev:api": "wrangler dev --local --port 8787",
+    "dev:local": "VITE_API_URL=http://127.0.0.1:8787 vite --port 3000",
+    "deploy:api": "wrangler deploy"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
@@ -38,6 +39,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261129.1",
     "@firebase/rules-unit-testing": "^5.0.2",
     "@types/express": "^4.17.21",
     "@types/node": "^22.14.0",
@@ -48,6 +50,7 @@
     "firebase-tools": "^15.37.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "wrangler": "^4.170.0"
   }
 }

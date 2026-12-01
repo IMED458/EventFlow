@@ -1,57 +1,62 @@
-import { FirebaseApp, getApp, getApps, initializeApp } from 'firebase/app';
-import { Auth, connectAuthEmulator, getAuth } from 'firebase/auth';
-import { Firestore, connectFirestoreEmulator, initializeFirestore, getFirestore } from 'firebase/firestore';
+// Where the EventFlow API (Cloudflare Worker + D1) lives.
+// Production: the deployed Worker. Local dev / tests: VITE_API_URL or EVENTFLOW_API.
 
-// Public web config — safe to ship in the browser. Access is enforced by
-// Firebase Auth + firestore.rules, not by hiding these values.
-export const firebaseConfig = {
-  apiKey: 'AIzaSyD7Dc2081GB4s1VkIuPlaL4wuhnDcWaXm4',
-  authDomain: 'eventflow-a20f5.firebaseapp.com',
-  projectId: 'eventflow-a20f5',
-  storageBucket: 'eventflow-a20f5.firebasestorage.app',
-  messagingSenderId: '513866351454',
-  appId: '1:513866351454:web:f2651c266b73ecfc0ac5cf',
-  measurementId: 'G-3XF6V5JMWX',
-};
+export const PROD_API = 'https://eventflow-api.workers.dev';
 
-let app: FirebaseApp;
-let db: Firestore;
-let auth: Auth;
-
-/** Local development against the Firebase emulator: add ?emulator=1 or set VITE_USE_EMULATOR=1. */
-function useEmulator(): boolean {
-  // Node tests run under `firebase emulators:exec`, which sets FIRESTORE_EMULATOR_HOST.
-  if (typeof process !== 'undefined' && process.env?.FIRESTORE_EMULATOR_HOST) return true;
+export function apiBase(): string {
+  if (typeof process !== 'undefined' && process.env?.EVENTFLOW_API) return process.env.EVENTFLOW_API.replace(/\/+$/, '');
   try {
-    if (import.meta.env?.VITE_USE_EMULATOR === '1') return true;
+    const v = import.meta.env?.VITE_API_URL as string | undefined;
+    if (v) return v.replace(/\/+$/, '');
   } catch {
     // not running under Vite
   }
-  return typeof window !== 'undefined' && /[?&]emulator=1/.test(window.location.search);
+  return PROD_API;
 }
 
-export function getFirebase() {
-  if (!app) {
-    const emulator = useEmulator();
-    const config = emulator
-      ? { ...firebaseConfig, projectId: (typeof process !== 'undefined' && process.env?.GCLOUD_PROJECT) || 'demo-eventflow' }
-      : firebaseConfig;
-    app = getApps().length ? getApp() : initializeApp(config);
-    db = initializeFirestore(app, { ignoreUndefinedProperties: true });
-    auth = getAuth(app);
-    if (emulator) {
-      connectFirestoreEmulator(db, '127.0.0.1', 8080);
-      connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
-    }
+// Session token: kept in localStorage in the browser, in memory under Node tests.
+const KEY = 'eventflow.session';
+let memoryToken = '';
+const store = () => (typeof localStorage !== 'undefined' ? localStorage : null);
+export function getToken(): string {
+  try {
+    return store()?.getItem(KEY) || memoryToken;
+  } catch {
+    return memoryToken;
   }
-  return { app, db, auth };
+}
+export function setToken(token: string) {
+  memoryToken = token;
+  try {
+    if (token) store()?.setItem(KEY, token);
+    else store()?.removeItem(KEY);
+  } catch {
+    // private mode: memory only
+  }
 }
 
-/** For tests: use an already-configured Firestore instance (e.g. from @firebase/rules-unit-testing). */
-export function setFirestoreForTests(testDb: Firestore, testAuth?: Auth) {
-  db = testDb;
-  if (testAuth) auth = testAuth;
-  app = app || (getApps().length ? getApp() : initializeApp(firebaseConfig));
+export class NetworkError extends Error {
+  code = 'unavailable';
 }
 
-export { getFirestore };
+/** POST/GET to the Worker. Rejects with { status, code, message } on errors. */
+export async function apiCall<T>(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(apiBase() + path, {
+      method,
+      headers: { 'Content-Type': 'application/json', ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new NetworkError('ინტერნეტთან კავშირი ვერ დამყარდა. სცადეთ ხელახლა.');
+  }
+  const data = (await res.json().catch(() => ({}))) as { error?: { code: string; message: string } } & T;
+  if (!res.ok || data.error) {
+    const err = new Error(data.error?.message || `HTTP ${res.status}`) as Error & { status: number; code: string };
+    err.status = res.status;
+    err.code = data.error?.code || (res.status === 429 ? 'resource-exhausted' : 'internal');
+    throw err;
+  }
+  return data;
+}

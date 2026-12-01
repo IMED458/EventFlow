@@ -1,4 +1,4 @@
-// End-to-end tests against the Firebase emulators (Firestore + Auth).
+// End-to-end tests against a local Worker + D1 (wrangler dev).
 // Run with: npm test
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -286,7 +286,9 @@ test('event cover, full user editing / deletion, delete all tickets', async () =
   const after = (await call('GET', '/staff')).staff.find((m: any) => m.id === door.id);
   assert.equal(after.full_name, 'Door Edited');
   assert.equal(after.role_code, 'door_supervisor');
-  assert.equal((await call('POST', `/staff/${door.id}/reset-password`)).ok, true);
+  const reset = await call('POST', `/staff/${door.id}/reset-password`);
+  assert.equal(reset.ok, true);
+  assert.ok(String(reset.tempPassword).length >= 8);
   // cannot delete yourself
   const me = (await call('GET', '/auth/me')).user;
   await expectError(call('DELETE', `/staff/${me.id}`), 'VALIDATION');
@@ -295,13 +297,14 @@ test('event cover, full user editing / deletion, delete all tickets', async () =
   await call('DELETE', `/staff/${door.id}`);
   assert.equal((await call('GET', '/staff')).staff.some((m: any) => m.id === door.id), false);
   await logout();
-  await expectError(loginAs(DOOR), 'NO_ACCESS');
+  await expectError(loginAs({ email: DOOR.email, password: reset.tempPassword }), 'NO_ACCESS');
   // the same e-mail can be added again later
   await loginAs(ADMIN);
   const again = await call('POST', '/staff/invite', { email: DOOR.email, password: 'whatever-123', fullName: 'Door Back', roleCode: 'door_staff', eventId });
   assert.equal(again.restored, true);
   await logout();
-  assert.equal((await loginAs(DOOR)).user.fullName, 'Door Back');
+  assert.equal((await loginAs({ email: DOOR.email, password: 'whatever-123' })).user.fullName, 'Door Back');
+  await expectError(loginAs({ email: DOOR.email, password: reset.tempPassword }), 'BAD_LOGIN');
 
   // delete all tickets of the event
   await loginAs(ADMIN);

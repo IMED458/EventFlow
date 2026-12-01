@@ -1,5 +1,5 @@
 import QRCode from 'qrcode';
-import { WriteBatch, increment, limit, orderBy, where } from 'firebase/firestore';
+import { WriteBatch, increment, limit, orderBy, where } from '../fs';
 import { requirePerm } from '../session';
 import { invalidateStats } from '../stats';
 import { C, Row, auditOp, byEvent, commitInChunks, countWhere, getMany, getRow, listNewest, listRows, ref } from '../store';

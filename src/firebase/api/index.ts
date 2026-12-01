@@ -1,4 +1,3 @@
-import { FirebaseError } from 'firebase/app';
 import * as session from '../session';
 import { ApiError } from '../util';
 import * as checkin from './checkin';
@@ -9,8 +8,8 @@ import * as passes from './passes';
 import * as reports from './reports';
 import * as staff from './staff';
 
-// The app used to talk to an Express server at /api/...; every page still calls
-// the same paths. This router answers them straight from Firestore in the browser.
+// Every page calls the same REST-style paths; this router answers them in the
+// browser, storing data through the EventFlow Worker (Cloudflare D1).
 
 type Handler = (m: RegExpMatchArray, body: any, params: URLSearchParams) => Promise<unknown>;
 const routes: Array<[string, RegExp, Handler]> = [];
@@ -24,12 +23,9 @@ on('POST', '/auth/login', async (_m, b) => ({ user: await session.login(String(b
 on('POST', '/auth/logout', async () => { await session.logout(); return { ok: true }; });
 on('GET', '/auth/me', async () => ({ user: await session.me() }));
 on('PATCH', '/auth/profile', (_m, b) => staff.updateProfile(b));
-on('POST', '/auth/forgot-password', async (_m, b) => {
-  await session.sendReset(String(b?.email || ''));
-  return { ok: true, message: 'თუ ანგარიში არსებობს, პაროლის აღდგენის ბმული გაიგზავნა ელ. ფოსტაზე' };
-});
+on('POST', '/auth/forgot-password', async () => ({ ok: true, message: 'პაროლის აღსადგენად მიმართეთ ადმინისტრატორს — ის „თანამშრომლებში“ ახალ პაროლს დაგიყენებთ' }));
 on('POST', '/auth/reset-password', async () => {
-  throw new ApiError(400, 'USE_EMAIL_LINK', 'პაროლი შეცვალეთ ელ. ფოსტაზე მიღებული ბმულით');
+  throw new ApiError(400, 'ASK_ADMIN', 'პაროლის აღსადგენად მიმართეთ ადმინისტრატორს');
 });
 on('GET', '/organization', () => staff.getOrganization());
 on('PATCH', '/organization', (_m, b) => staff.patchOrganization(b));
@@ -124,16 +120,16 @@ on('GET', '/public/invite/:token', (m) => invites.publicEvent(decodeURIComponent
 on('POST', '/public/invite/:token/start', (m, b) => invites.publicRegister(decodeURIComponent(m[1]), b));
 on('GET', '/public/invite/:token/passes', (m, b) => invites.publicPasses(decodeURIComponent(m[1]), String(b?.session || '')));
 
-function friendlyFirebaseError(err: FirebaseError): ApiError {
-  if (err.code === 'permission-denied') return new ApiError(403, 'FORBIDDEN', 'წვდომა აკრძალულია (Firestore წესები)');
-  if (err.code === 'unavailable') return new ApiError(503, 'OFFLINE', 'ინტერნეტთან კავშირი ვერ დამყარდა. სცადეთ ხელახლა.');
-  if (err.code === 'resource-exhausted') return new ApiError(429, 'QUOTA', 'Firebase-ის დღიური ლიმიტი ამოიწურა. ჩართეთ Blaze გეგმა ან სცადეთ ხვალ.');
-  if (err.code === 'failed-precondition' && /index/i.test(err.message)) {
-    console.error(err.message);
-    return new ApiError(500, 'INDEX_MISSING', 'Firestore index ჯერ იქმნება — სცადეთ 1-2 წუთში');
+function friendlyError(err: unknown): unknown {
+  if (err instanceof ApiError) return err;
+  const code = (err as { code?: string })?.code || '';
+  if (code === 'unavailable') return new ApiError(503, 'OFFLINE', 'ინტერნეტთან კავშირი ვერ დამყარდა. სცადეთ ხელახლა.');
+  if (code === 'resource-exhausted' || /limit|exceeded/i.test(String((err as Error)?.message))) {
+    return new ApiError(429, 'QUOTA', 'სერვერის დღიური ლიმიტი ამოიწურა — განახლდება 04:00-ზე (თბილისის დრო)');
   }
-  if (err.code === 'aborted') return new ApiError(409, 'CONFLICT', 'ერთდროული ცვლილება — სცადეთ ხელახლა');
-  return new ApiError(500, err.code, err.message);
+  if (code === 'conflict') return new ApiError(409, 'CONFLICT', 'ერთდროული ცვლილება — სცადეთ ხელახლა');
+  if (code) return new ApiError(500, code, (err as Error).message);
+  return err;
 }
 
 /** Same contract as the old fetch('/api' + path): resolves with JSON, rejects with Error(message). */
@@ -147,8 +143,7 @@ export async function request<T = unknown>(method: string, fullPath: string, bod
     try {
       return (await h(match, body ?? {}, params)) as T;
     } catch (err) {
-      if (err instanceof FirebaseError) throw friendlyFirebaseError(err);
-      throw err;
+      throw friendlyError(err);
     }
   }
   throw new ApiError(404, 'NO_ROUTE', `Unknown API route: ${method} ${path}`);

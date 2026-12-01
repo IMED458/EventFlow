@@ -1,4 +1,4 @@
-import { limit, orderBy, where } from 'firebase/firestore';
+import { limit, orderBy, where } from '../fs';
 import { requirePerm } from '../session';
 import { fullStats } from '../stats';
 import { C, listNewest, Row, byEvent, countWhere, getMany, listRows } from '../store';

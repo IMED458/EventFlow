@@ -141,7 +141,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 4200);
   }, []);
 
-  // All data lives in Firebase (Firestore + Auth). `apiFetch` keeps the old
+  // All data lives in the EventFlow API (Cloudflare Worker + D1). `apiFetch` keeps the old
   // REST-style contract so every page works unchanged.
   const apiFetch = useCallback(async <T = unknown>(path: string, init: RequestInit = {}): Promise<T> => {
     const body = typeof init.body === 'string' && init.body ? JSON.parse(init.body) : undefined;

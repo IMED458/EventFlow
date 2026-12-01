@@ -118,8 +118,12 @@ export const StaffPage: React.FC = () => {
   const sendPasswordReset = async () => {
     if (!editUser) return;
     try {
-      await apiFetch(`/staff/${editUser.id}/reset-password`, { method: 'POST' });
-      showToast(lang === 'ka' ? `პაროლის განახლების ბმული გაეგზავნა: ${editUser.email}` : `Password reset link sent to ${editUser.email}`, 'success');
+      const res = await apiFetch<{ tempPassword: string }>(`/staff/${editUser.id}/reset-password`, { method: 'POST' });
+      window.alert(
+        lang === 'ka'
+          ? `${editUser.email} — ახალი დროებითი პაროლი:\n\n${res.tempPassword}\n\nგადაეცით თანამშრომელს. შესვლის შემდეგ პროფილში შეცვლის.`
+          : `${editUser.email} — new temporary password:\n\n${res.tempPassword}\n\nGive it to the staff member; they can change it in their profile.`
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Error', 'error');
     }
@@ -418,7 +422,7 @@ export const StaffPage: React.FC = () => {
             <div className="space-y-2 border-t border-slate-100 pt-4 dark:border-slate-800">
               <button type="button" onClick={sendPasswordReset} className="btn-secondary w-full">
                 <KeyRound className="h-4 w-4" />
-                {lang === 'ka' ? 'პაროლის განახლება (ბმული ელ. ფოსტაზე)' : 'Reset password (link by e-mail)'}
+                {lang === 'ka' ? 'ახალი დროებითი პაროლი' : 'New temporary password'}
               </button>
               <p className="text-[11px] text-slate-500">
                 {lang === 'ka'

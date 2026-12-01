@@ -1,4 +1,4 @@
-import { WriteBatch, deleteDoc, where } from 'firebase/firestore';
+import { WriteBatch, deleteDoc, where } from '../fs';
 import { buildRefinedDesignPresets } from '../presets';
 import { SessionUser, requirePerm, requireUser } from '../session';
 import { fullStats, invalidateStats, lightStats, listGates, listZones } from '../stats';

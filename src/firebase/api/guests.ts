@@ -1,4 +1,4 @@
-import { QueryConstraint, WriteBatch, limit, orderBy, runTransaction, where } from 'firebase/firestore';
+import { QueryConstraint, WriteBatch, limit, orderBy, runTransaction, where } from '../fs';
 import { hasPermission, normalizeSearchText } from '../../lib/domain';
 import { requirePerm } from '../session';
 import { invalidateStats } from '../stats';

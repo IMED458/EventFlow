@@ -1,4 +1,4 @@
-import { where } from 'firebase/firestore';
+import { where } from './fs';
 import { C, Row, byEvent, countWhere, getRow, listRows, sumWhere } from './store';
 
 // Statistics use Firestore count()/sum() aggregations (≈1 read per 1000

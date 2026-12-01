@@ -1,4 +1,4 @@
-import { Timestamp, WriteBatch, getDoc, limit, orderBy, runTransaction, where } from 'firebase/firestore';
+import { Timestamp, WriteBatch, getDoc, limit, orderBy, runTransaction, where } from '../fs';
 import { maskPhone, normalizePhone } from '../../lib/phone';
 import { requirePerm } from '../session';
 import { invalidateStats } from '../stats';

@@ -1,0 +1,10 @@
+# EventFlow API: Cloudflare Worker + D1 (free plan)
+name = "eventflow-api"
+main = "worker/index.ts"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "eventflow"
+database_id = "967efbbd-fe75-4568-a6b6-9a4733a11ab0"

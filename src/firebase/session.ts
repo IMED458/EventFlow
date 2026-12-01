@@ -1,20 +1,11 @@
-import { deleteApp, initializeApp } from 'firebase/app';
-import {
-  createUserWithEmailAndPassword,
-  getAuth,
-  onAuthStateChanged,
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
-  signOut,
-  updatePassword,
-  User,
-  connectAuthEmulator,
-} from 'firebase/auth';
-import { doc, getDoc, writeBatch } from 'firebase/firestore';
+import { writeBatch } from './fs';
 import { PermissionCode, RoleCode, hasPermission, resolveEffectivePermissions } from '../lib/domain';
-import { firebaseConfig, getFirebase } from './app';
-import { C, Row, db, getRow, ref } from './store';
+import { apiCall, getToken, setToken } from './app';
+import { C, Row, getRow, ref } from './store';
 import { ApiError, genId, nowIso } from './util';
+
+// Logins live in the EventFlow Worker (e-mail + password, session token).
+// What a person may do comes from their `members` record, as before.
 
 export interface SessionUser {
   id: string;
@@ -31,26 +22,15 @@ export interface SessionUser {
 
 let current: SessionUser | null = null;
 
-function waitForAuth(): Promise<User | null> {
-  const { auth } = getFirebase();
-  if (auth.currentUser) return Promise.resolve(auth.currentUser);
-  return new Promise((resolve) => {
-    const unsub = onAuthStateChanged(auth, (u) => {
-      unsub();
-      resolve(u);
-    });
-  });
-}
-
-async function loadMember(user: User): Promise<SessionUser> {
-  const m = await getRow(C.members, user.uid);
+async function loadMember(uid: string, email: string): Promise<SessionUser> {
+  const m = await getRow(C.members, uid);
   if (!m || m.is_active !== true) {
     throw new ApiError(403, 'NO_ACCESS', 'ორგანიზაციაში წვდომა შეჩერებულია ან ანგარიში არ არის დამატებული');
   }
   const org = await getRow(C.orgs, m.org_id);
   const ctx = {
-    id: user.uid,
-    email: String(m.email || user.email || ''),
+    id: uid,
+    email: String(m.email || email || ''),
     fullName: String(m.full_name || ''),
     phone: String(m.phone || ''),
     organizationId: String(m.org_id),
@@ -63,14 +43,24 @@ async function loadMember(user: User): Promise<SessionUser> {
 }
 
 export async function me(): Promise<SessionUser> {
-  const user = await waitForAuth();
-  if (!user) throw new ApiError(401, 'UNAUTHENTICATED', 'ავტორიზაცია აუცილებელია');
-  current = await loadMember(user);
+  if (!getToken()) throw new ApiError(401, 'UNAUTHENTICATED', 'ავტორიზაცია აუცილებელია');
+  let who: { uid: string; email: string };
+  try {
+    who = await apiCall<{ uid: string; email: string }>('/auth/me');
+  } catch (err) {
+    if ((err as { status?: number }).status === 401) {
+      setToken('');
+      current = null;
+      throw new ApiError(401, 'UNAUTHENTICATED', 'ავტორიზაცია აუცილებელია');
+    }
+    throw err;
+  }
+  current = await loadMember(who.uid, who.email);
   return current;
 }
 
 export async function requireUser(): Promise<SessionUser> {
-  if (current && getFirebase().auth.currentUser?.uid === current.id) return current;
+  if (current && getToken()) return current;
   return me();
 }
 
@@ -84,61 +74,66 @@ export async function requirePerm(perm: PermissionCode): Promise<SessionUser> {
 
 function authMessage(err: unknown): string {
   const code = (err as { code?: string })?.code || '';
-  if (code.includes('invalid-credential') || code.includes('wrong-password') || code.includes('user-not-found') || code.includes('invalid-email')) {
-    return 'არასწორი ელ. ფოსტა ან პაროლი';
-  }
-  if (code.includes('too-many-requests')) return 'ძალიან ბევრი მცდელობა, სცადეთ მოგვიანებით';
-  if (code.includes('email-already-in-use')) return 'ამ ელ. ფოსტით მომხმარებელი უკვე არსებობს';
-  if (code.includes('weak-password')) return 'პაროლი უნდა იყოს მინიმუმ 8 სიმბოლო';
-  if (code.includes('network')) return 'ინტერნეტთან კავშირი ვერ დამყარდა';
-  if (code.includes('operation-not-allowed')) return 'Firebase-ში ჩართეთ Email/Password ავტორიზაცია';
+  if (code === 'invalid-credential' || code === 'invalid-email') return 'არასწორი ელ. ფოსტა ან პაროლი';
+  if (code === 'email-already-in-use') return 'ამ ელ. ფოსტით მომხმარებელი უკვე არსებობს';
+  if (code === 'weak-password') return 'პაროლი უნდა იყოს მინიმუმ 8 სიმბოლო';
+  if (code === 'unavailable') return 'ინტერნეტთან კავშირი ვერ დამყარდა';
   return err instanceof Error ? err.message : 'ავტორიზაციის შეცდომა';
 }
 
 export async function login(email: string, password: string): Promise<SessionUser> {
+  current = null;
   try {
-    await signInWithEmailAndPassword(getFirebase().auth, email.trim(), password);
+    const res = await apiCall<{ token: string }>('/auth/login', { email: email.trim(), password });
+    setToken(res.token);
   } catch (err) {
     throw new ApiError(401, 'BAD_LOGIN', authMessage(err));
   }
   try {
     return await me();
   } catch (err) {
-    await signOut(getFirebase().auth);
+    await logout();
     throw err;
   }
 }
 
 export async function logout() {
   current = null;
-  await signOut(getFirebase().auth);
+  try {
+    if (getToken()) await apiCall('/auth/logout', {});
+  } catch {
+    // signing out locally is enough
+  }
+  setToken('');
 }
 
 export async function setupStatus() {
-  const snap = await getDoc(doc(db(), C.meta, 'setup'));
-  return { needsSetup: !snap.exists(), demoMode: false };
+  const setup = await getRow(C.meta, 'setup');
+  return { needsSetup: !setup, demoMode: false };
 }
 
 /** First run: creates the organisation and makes this account super_admin. */
 export async function setupFirstAdmin(input: { organizationName: string; fullName: string; email: string; password: string }) {
-  const { auth } = getFirebase();
   const status = await setupStatus();
   if (!status.needsSetup) throw new ApiError(403, 'ALREADY_SETUP', 'სისტემა უკვე ინიციალიზებულია');
-  let user: User;
+  let uid: string;
   try {
-    user = (await createUserWithEmailAndPassword(auth, input.email.trim(), input.password)).user;
+    const res = await apiCall<{ uid: string; token: string }>('/auth/signup', { mode: 'setup', email: input.email.trim(), password: input.password });
+    uid = res.uid;
+    setToken(res.token);
   } catch (err) {
+    if ((err as { code?: string }).code === 'already-setup') throw new ApiError(403, 'ALREADY_SETUP', 'სისტემა უკვე ინიციალიზებულია');
     throw new ApiError(400, 'SETUP_FAILED', authMessage(err));
   }
   const orgId = genId('org');
-  const b = writeBatch(db());
+  const b = writeBatch();
   b.set(ref(C.orgs, orgId), {
     name: input.organizationName.trim(),
     default_language: 'ka',
     timezone: 'Asia/Tbilisi',
     created_at: nowIso(),
   });
-  b.set(ref(C.members, user.uid), {
+  b.set(ref(C.members, uid), {
     email: input.email.trim().toLowerCase(),
     full_name: input.fullName.trim(),
     phone: '',
@@ -149,53 +144,40 @@ export async function setupFirstAdmin(input: { organizationName: string; fullNam
     is_active: true,
     created_at: nowIso(),
   });
-  b.set(doc(db(), C.meta, 'setup'), { org_id: orgId, created_at: nowIso() });
+  b.set(ref(C.meta, 'setup'), { org_id: orgId, created_at: nowIso() });
   await b.commit();
   return me();
 }
 
-/**
- * Creates a staff login without signing the admin out: a throw-away secondary
- * Firebase app does the sign-up, then the admin writes the member record.
- */
+/** Creates a staff login (the admin stays signed in). */
 export async function createStaffAccount(email: string, password: string): Promise<string> {
-  const secondary = initializeApp({ ...firebaseConfig, projectId: getFirebase().app.options.projectId }, `staff-${Date.now()}`);
-  const secondaryAuth = getAuth(secondary);
-  const primaryAuth = getFirebase().auth as unknown as { emulatorConfig?: { host: string; port: number } };
-  if (primaryAuth.emulatorConfig) {
-    connectAuthEmulator(secondaryAuth, `http://${primaryAuth.emulatorConfig.host}:${primaryAuth.emulatorConfig.port}`, { disableWarnings: true });
-  }
   try {
-    const cred = await createUserWithEmailAndPassword(secondaryAuth, email.trim(), password);
-    await signOut(secondaryAuth);
-    return cred.user.uid;
+    return (await apiCall<{ uid: string }>('/auth/signup', { mode: 'staff', email: email.trim(), password })).uid;
   } catch (err) {
     throw new ApiError(409, 'STAFF_CREATE_FAILED', authMessage(err));
-  } finally {
-    await deleteApp(secondary);
   }
 }
 
-export async function changeOwnPassword(newPassword: string) {
-  const u = getFirebase().auth.currentUser;
-  if (!u) throw new ApiError(401, 'UNAUTHENTICATED', 'ავტორიზაცია აუცილებელია');
+/** An organiser sets a staff member's password. */
+export async function setStaffPassword(uid: string, password: string) {
   try {
-    await updatePassword(u, newPassword);
+    await apiCall('/auth/admin-password', { uid, newPassword: password });
   } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    if (code.includes('requires-recent-login')) {
-      throw new ApiError(400, 'RELOGIN', 'პაროლის შესაცვლელად გამოდით და თავიდან შედით სისტემაში');
-    }
     throw new ApiError(400, 'PASSWORD_FAILED', authMessage(err));
   }
 }
 
-export async function sendReset(email: string) {
+export async function changeOwnPassword(newPassword: string) {
   try {
-    await sendPasswordResetEmail(getFirebase().auth, email.trim());
-  } catch {
-    // never reveal whether the account exists
+    await apiCall('/auth/password', { newPassword });
+  } catch (err) {
+    throw new ApiError(400, 'PASSWORD_FAILED', authMessage(err));
   }
+}
+
+/** There is no e-mail service: passwords are reset by an administrator. */
+export async function sendReset(_email: string) {
+  // intentionally empty
 }
 
 export function invalidateSession() {

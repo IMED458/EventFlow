@@ -1,4 +1,4 @@
-import { QueryConstraint, limit, orderBy, runTransaction, where } from 'firebase/firestore';
+import { QueryConstraint, limit, orderBy, runTransaction, where } from '../fs';
 import { PermissionCode, ScanStatusCode, evaluateScanAccess } from '../../lib/domain';
 import { SessionUser, requirePerm, requireUser } from '../session';
 import { invalidateStats } from '../stats';
