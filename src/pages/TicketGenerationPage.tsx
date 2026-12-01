@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Ban, CheckCircle2, Download, ImageDown, QrCode, RefreshCw, Share2, Sparkles, Ticket, Trash2, UserPlus, X } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { InvitationTemplate } from '../lib/invitationRenderer';
@@ -25,6 +25,8 @@ export const TicketGenerationPage: React.FC = () => {
   const [shown, setShown] = useState(300); // rows rendered at once (big batches stay smooth on phones)
   const [sharePass, setSharePass] = useState<Record<string, any> | null>(null);
   const [downloading, setDownloading] = useState<{ done: number; total: number } | null>(null);
+  const downloadAbort = useRef<AbortController | null>(null);
+  const stopDownload = () => downloadAbort.current?.abort();
 
   const [batchForm, setBatchForm] = useState({
     categoryId: '',
@@ -145,9 +147,12 @@ export const TicketGenerationPage: React.FC = () => {
   const downloadPasses = async (ids: string[]) => {
     if (!selectedEventId || ids.length === 0 || downloading) return;
     setDownloading({ done: 0, total: ids.length });
+    const controller = new AbortController();
+    downloadAbort.current = controller;
     try {
       const items: Array<{ pass: Record<string, any>; qrDataUrl: string }> = [];
       for (let i = 0; i < ids.length; i += 200) {
+        if (controller.signal.aborted) throw new DOMException('Download stopped', 'AbortError');
         const part = await apiFetch<{ items: Array<{ pass: Record<string, any>; qrDataUrl: string }> }>(`/events/${selectedEventId}/passes/bulk-qr`, {
           method: 'POST',
           body: JSON.stringify({ passIds: ids.slice(i, i + 200) }),
@@ -156,12 +161,15 @@ export const TicketGenerationPage: React.FC = () => {
         setDownloading({ done: Math.min(ids.length, i + 200), total: ids.length * 2 });
       }
       await downloadDesignedPasses(items, templates, batchForm.templateId || null, (done, total) =>
-        setDownloading({ done: total + done, total: total * 2 })
+        setDownloading({ done: total + done, total: total * 2 }),
+        controller.signal
       );
       await markPasses(items.map((it) => String(it.pass.id)), 'download');
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Download failed', 'error');
+      if (controller.signal.aborted) showToast(lang === 'ka' ? 'გადმოწერა შეჩერდა' : 'Download stopped', 'info');
+      else showToast(err instanceof Error ? err.message : 'Download failed', 'error');
     } finally {
+      downloadAbort.current = null;
       setDownloading(null);
     }
   };
@@ -258,6 +266,23 @@ export const TicketGenerationPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {downloading && (
+        <div className="fixed inset-x-3 bottom-3 z-50 mx-auto flex max-w-md items-center gap-3 rounded-2xl border border-slate-200 bg-white p-3 shadow-xl dark:border-slate-700 dark:bg-slate-900" style={{ marginBottom: 'env(safe-area-inset-bottom)' }}>
+          <div className="min-w-0 flex-1">
+            <div className="flex justify-between text-xs font-semibold">
+              <span>{lang === 'ka' ? 'ბილეთები იტვირთება…' : 'Downloading tickets…'}</span>
+              <span>{Math.round((downloading.done / downloading.total) * 100)}%</span>
+            </div>
+            <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+              <div className="h-full rounded-full bg-teal-500 transition-all" style={{ width: `${(downloading.done / downloading.total) * 100}%` }} />
+            </div>
+          </div>
+          <button type="button" onClick={stopDownload} className="btn-secondary min-h-10 shrink-0 px-3 text-xs text-red-600">
+            <X className="h-4 w-4" />
+            {lang === 'ka' ? 'შეჩერება' : 'Stop'}
+          </button>
+        </div>
+      )}
       {/* Recipient & N-Ticket Designed Generator */}
       <TicketDesignGenerator
         categories={categories}

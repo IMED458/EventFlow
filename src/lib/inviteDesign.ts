@@ -53,8 +53,13 @@ export async function downloadDesignedPasses(
   items: Array<{ pass: Record<string, any>; qrDataUrl: string }>,
   templates: InvitationTemplate[],
   fallbackTemplateId: string | null,
-  onProgress?: (done: number, total: number) => void
+  onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal
 ) {
+  const stopIfAborted = () => {
+    if (signal?.aborted) throw new DOMException('Download stopped', 'AbortError');
+  };
+  stopIfAborted();
   const { renderInvitationToCanvas } = await import('./invitationRenderer');
   const pick = (id: string | null | undefined) =>
     templates.find((t) => t.id === id) || templates.find((t) => t.id === fallbackTemplateId) || fallbackInviteTemplate();
@@ -86,12 +91,15 @@ export async function downloadDesignedPasses(
   const JSZip = (await import('jszip')).default;
   const zip = new JSZip();
   for (let i = 0; i < items.length; i++) {
+    stopIfAborted();
     await renderInvitationToCanvas(canvas, pick(items[i].pass.template_id), toPayload(items[i]));
     const n = items[i].pass.batch_index ? `${String(items[i].pass.batch_index).padStart(4, '0')}_` : '';
     zip.file(`${n}${items[i].pass.ticket_number}.png`, canvas.toDataURL('image/png').split(',')[1], { base64: true });
     onProgress?.(i + 1, items.length);
   }
+  stopIfAborted();
   const blob = await zip.generateAsync({ type: 'blob' });
+  stopIfAborted();
   const url = URL.createObjectURL(blob);
   save(url, `tickets_${items.length}.zip`);
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
