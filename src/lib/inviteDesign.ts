@@ -82,11 +82,13 @@ export async function downloadDesignedPasses(
     onProgress?.(1, 1);
     return;
   }
+  items = [...items].sort((a, b) => Number(a.pass.batch_index || 0) - Number(b.pass.batch_index || 0));
   const JSZip = (await import('jszip')).default;
   const zip = new JSZip();
   for (let i = 0; i < items.length; i++) {
     await renderInvitationToCanvas(canvas, pick(items[i].pass.template_id), toPayload(items[i]));
-    zip.file(`${items[i].pass.ticket_number}.png`, canvas.toDataURL('image/png').split(',')[1], { base64: true });
+    const n = items[i].pass.batch_index ? `${String(items[i].pass.batch_index).padStart(4, '0')}_` : '';
+    zip.file(`${n}${items[i].pass.ticket_number}.png`, canvas.toDataURL('image/png').split(',')[1], { base64: true });
     onProgress?.(i + 1, items.length);
   }
   const blob = await zip.generateAsync({ type: 'blob' });

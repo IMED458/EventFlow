@@ -41,6 +41,7 @@ export const C = {
   invites: 'invites',
   inviteLinks: 'inviteLinks',
   registrations: 'registrations',
+  batches: 'batches',
 } as const;
 
 export const db = () => getFirebase().db;

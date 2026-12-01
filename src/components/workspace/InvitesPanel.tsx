@@ -168,6 +168,35 @@ export const InvitesPanel: React.FC = () => {
     run('status', () => apiFetch(`/events/${selectedEventId}/invites/status`, { method: 'POST', body: JSON.stringify({ status }) }),
       status === 'active' ? L('რეგისტრაცია გაიხსნა', 'Registration opened') : status === 'paused' ? L('რეგისტრაცია შეჩერდა', 'Registration paused') : L('რეგისტრაცია დაიხურა', 'Registration closed'));
 
+  const disableLink = () =>
+    confirmAction({
+      title: L('ლინკის გაუქმება', 'Cancel link'),
+      message: L(
+        'ლინკი მაშინვე შეწყვეტს მუშაობას და ახალი რეგისტრაცია ვეღარ მოხდება. უკვე გაცემული მოსაწვევები ძალაში რჩება. ლინკის ხელახლა ჩართვა პარამეტრებიდან შეიძლება.',
+        'The link stops working at once and no one can register. Invitations already issued stay valid. You can turn it on again in the settings.'
+      ),
+      confirmLabel: L('გაუქმება', 'Cancel link'),
+      destructive: true,
+      onConfirm: () => run('disable', () => apiFetch(`/events/${selectedEventId}/invites/disable`, { method: 'POST' }), L('ლინკი გაუქმდა', 'Link cancelled')),
+    });
+
+  const deleteLink = () =>
+    confirmAction({
+      title: L('ლინკის სრული წაშლა', 'Delete link completely'),
+      message: L(
+        `წაიშლება ლინკი, ყველა რეგისტრაცია და ამ ლინკით გაცემული ყველა მოსაწვევი (${data?.stats.issued ?? 0} QR) მათი სკანირების ისტორიით. მათი QR კოდები აღარ იმუშავებს. ეს შეუქცევადია.`,
+        `The link, every registration and every invitation issued through it (${data?.stats.issued ?? 0} QR) with their scan history will be deleted. Their QR codes stop working. This cannot be undone.`
+      ),
+      confirmLabel: L('ყველაფრის წაშლა', 'Delete everything'),
+      destructive: true,
+      onConfirm: async () => {
+        const res = await apiFetch<{ deleted: number }>(`/events/${selectedEventId}/invites/delete`, { method: 'POST' });
+        showToast(L(`ლინკი წაიშალა (${res.deleted} მოსაწვევი)`, `Link deleted (${res.deleted} invitations)`), 'success');
+        setDetail(null);
+        await refreshAll();
+      },
+    });
+
   const regenerate = () =>
     confirmAction({
       title: L('ახალი ლინკის შექმნა', 'Replace link'),
@@ -340,6 +369,8 @@ export const InvitesPanel: React.FC = () => {
                   <button type="button" disabled={busy === 'status'} onClick={() => setStatus('closed')} className="btn-secondary min-h-9 px-3 text-xs"><Lock className="h-3.5 w-3.5" />{L('დახურვა', 'Close')}</button>
                 )}
                 <button type="button" disabled={busy === 'regen'} onClick={regenerate} className="btn-secondary min-h-9 px-3 text-xs text-rose-700"><RefreshCw className="h-3.5 w-3.5" />{L('ახალი ლინკი', 'New link')}</button>
+                <button type="button" disabled={busy === 'disable'} onClick={disableLink} className="btn-secondary min-h-9 px-3 text-xs text-rose-700"><Ban className="h-3.5 w-3.5" />{L('ლინკის გაუქმება', 'Cancel link')}</button>
+                <button type="button" onClick={deleteLink} className="btn-secondary min-h-9 border-red-200 px-3 text-xs font-bold text-red-700 hover:bg-red-50 dark:border-red-900 dark:hover:bg-red-950/40"><Trash2 className="h-3.5 w-3.5" />{L('ლინკის წაშლა მოსაწვევებით', 'Delete link + invitations')}</button>
               </div>
             )}
             <p className="mt-3 text-[11px] text-slate-500">

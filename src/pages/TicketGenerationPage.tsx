@@ -19,6 +19,10 @@ export const TicketGenerationPage: React.FC = () => {
   const [issuing, setIssuing] = useState(false);
   const [lastBatch, setLastBatch] = useState<{ ids: string[]; label: string; batchId: string; name: string } | null>(null);
   const [batchFilter, setBatchFilter] = useState('');
+  const [batches, setBatches] = useState<Array<{ id: string; name: string; count: number; created_at: string }>>([]);
+  const [passTotal, setPassTotal] = useState(0);
+  const [listLimit, setListLimit] = useState(500);
+  const [shown, setShown] = useState(300); // rows rendered at once (big batches stay smooth on phones)
   const [sharePass, setSharePass] = useState<Record<string, any> | null>(null);
   const [downloading, setDownloading] = useState<{ done: number; total: number } | null>(null);
 
@@ -42,21 +46,28 @@ export const TicketGenerationPage: React.FC = () => {
       apiFetch<{ categories: Array<Record<string, any>> }>(`/events/${selectedEventId}/categories`),
       apiFetch<{ templates: InvitationTemplate[] }>(`/events/${selectedEventId}/templates`),
       apiFetch<{ guestLists: Array<Record<string, any>> }>(`/events/${selectedEventId}/guest-lists`),
-      apiFetch<{ passes: Array<Record<string, any>> }>(`/events/${selectedEventId}/passes`),
+      apiFetch<{ passes: Array<Record<string, any>>; total: number }>(
+        batchFilter ? `/events/${selectedEventId}/passes?batchId=${encodeURIComponent(batchFilter)}` : `/events/${selectedEventId}/passes?limit=${listLimit}`
+      ),
       apiFetch<{ guests: Array<Record<string, any>> }>(`/events/${selectedEventId}/guests?pageSize=200`),
     ]);
     setCategories(catRes.categories);
     setTemplates(tplRes.templates);
     setGuestLists(glRes.guestLists);
     setPasses(passRes.passes);
+    setPassTotal(Number(passRes.total ?? passRes.passes.length));
     setGuests(guestRes.guests);
+    const seen = Array.from(new Set(passRes.passes.map((p) => p.batch_id).filter(Boolean))).slice(0, 30).join(',');
+    apiFetch<{ batches: Array<{ id: string; name: string; count: number; created_at: string }> }>(`/events/${selectedEventId}/batches?ids=${encodeURIComponent(seen)}`)
+      .then((r) => setBatches(r.batches))
+      .catch(() => setBatches([]));
 
     setBatchForm((prev) => ({
       ...prev,
       categoryId: prev.categoryId || String(catRes.categories.find((c) => c.unlimited)?.id || '__invites__'),
       templateId: prev.templateId || String(tplRes.templates[0]?.id || ''),
     }));
-  }, [selectedEventId, apiFetch]);
+  }, [selectedEventId, apiFetch, batchFilter, listLimit]);
 
   useEffect(() => {
     load();
@@ -233,17 +244,9 @@ export const TicketGenerationPage: React.FC = () => {
     }
   };
 
-  // batches = tickets created together by "bulk generation"
-  const batches = Object.values(
-    passes.reduce<Record<string, { id: string; name: string; count: number; at: string }>>((acc, p) => {
-      if (!p.batch_id) return acc;
-      const b = (acc[p.batch_id] ||= { id: p.batch_id, name: p.batch_name || p.batch_id, count: 0, at: p.issued_at || '' });
-      b.count++;
-      if (String(p.issued_at) < b.at) b.at = String(p.issued_at);
-      return acc;
-    }, {})
-  ).sort((a, b) => b.at.localeCompare(a.at));
-  const visiblePasses = batchFilter ? passes.filter((p) => p.batch_id === batchFilter) : passes;
+  // the list already holds exactly one batch (all of it) or the newest tickets of the event
+  const visiblePasses = passes;
+  const numberOf = (p: Record<string, any>, i: number) => (batchFilter && p.batch_index ? Number(p.batch_index) : i + 1);
   const downloadBatch = async (batchId: string) => {
     const res = await apiFetch<{ ids: string[] }>(`/events/${selectedEventId}/passes?ids=active&batchId=${encodeURIComponent(batchId)}`);
     await downloadPasses(res.ids);
@@ -378,18 +381,18 @@ export const TicketGenerationPage: React.FC = () => {
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold">
-            {lang === 'ka' ? 'გაცემული ბილეთები და QR საშვები' : 'Issued Passes & QR Credentials'} ({visiblePasses.length})
+            {lang === 'ka' ? 'გაცემული ბილეთები და QR საშვები' : 'Issued Passes & QR Credentials'} ({batchFilter ? visiblePasses.length : passTotal})
           </h3>
           {passes.length > 0 && (
           <div className="flex flex-wrap gap-2">
           {batches.length > 0 && (
             <select
               value={batchFilter}
-              onChange={(e) => setBatchFilter(e.target.value)}
+              onChange={(e) => { setBatchFilter(e.target.value); setShown(300); }}
               aria-label={lang === 'ka' ? 'პარტია' : 'Batch'}
               className="min-h-9 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold dark:border-slate-700 dark:bg-slate-900"
             >
-              <option value="">{lang === 'ka' ? 'ყველა ბილეთი' : 'All tickets'} ({passes.length})</option>
+              <option value="">{lang === 'ka' ? 'ყველა ბილეთი' : 'All tickets'} ({batchFilter ? '…' : passTotal})</option>
               {batches.map((b) => (
                 <option key={b.id} value={b.id}>{b.id === lastBatch?.batchId ? '🆕 ' : ''}{b.name} ({b.count})</option>
               ))}
@@ -427,6 +430,7 @@ export const TicketGenerationPage: React.FC = () => {
           <table className="w-full text-xs text-left">
             <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
               <tr>
+                <th className="px-3 py-3 text-right">№</th>
                 <th className="px-4 py-3">{lang === 'ka' ? 'ბილეთის #' : 'Ticket #'}</th>
                 <th className="px-4 py-3">{lang === 'ka' ? 'კატეგორია' : 'Category'}</th>
                 <th className="px-4 py-3">{lang === 'ka' ? 'სტუმარი' : 'Guest'}</th>
@@ -436,10 +440,11 @@ export const TicketGenerationPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {visiblePasses.map((p) => {
+              {visiblePasses.slice(0, shown).map((p, i) => {
                 const isNew = Boolean(lastBatch && p.batch_id === lastBatch.batchId);
                 return (
                 <tr key={p.id} className={isNew ? 'bg-emerald-50/80 dark:bg-emerald-950/25' : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'}>
+                  <td className="px-3 py-3 text-right font-mono text-sm font-bold tabular-nums text-slate-500">{numberOf(p, i)}</td>
                   <td className={`px-4 py-3 ${isNew ? 'border-l-4 border-emerald-500' : ''}`}>
                     <span className="font-mono font-semibold">{p.ticket_number}</span>
                     {isNew && <span className="ml-2 rounded-full bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">{lang === 'ka' ? 'ახალი' : 'NEW'}</span>}
@@ -577,6 +582,23 @@ export const TicketGenerationPage: React.FC = () => {
             </tbody>
           </table>
         </div>
+        {(visiblePasses.length > shown || (!batchFilter && passTotal > passes.length)) && (
+          <div className="flex flex-col items-center gap-1 border-t border-slate-100 p-4 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => {
+                if (visiblePasses.length > shown) setShown((n) => n + 300);
+                else setListLimit((n) => n + 1000);
+              }}
+              className="btn-secondary"
+            >
+              {lang === 'ka' ? 'მეტის ჩვენება' : 'Show more'}
+            </button>
+            <span className="text-[11px] text-slate-500">
+              {Math.min(shown, visiblePasses.length)} / {batchFilter ? visiblePasses.length : passTotal}
+            </span>
+          </div>
+        )}
       </div>
 
       <ShareTicketModal

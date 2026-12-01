@@ -311,7 +311,7 @@ async function ensureVipOps(eventId: string, ev: Row, u: SessionUser) {
 export async function deleteEvent(eventId: string) {
   const u = await requirePerm('event:delete');
   await assertEventAccess(u, eventId);
-  const collections = [C.passes, C.guests, C.guestLists, C.categories, C.templates, C.zones, C.gates, C.eventStaff, C.admissions, C.scanAttempts, C.zoneLogs, C.registrations, C.artifacts];
+  const collections = [C.passes, C.guests, C.guestLists, C.categories, C.templates, C.zones, C.gates, C.eventStaff, C.admissions, C.scanAttempts, C.zoneLogs, C.registrations, C.artifacts, C.batches];
   const ops: Array<(b: WriteBatch) => void> = [];
   for (const col of collections) {
     const rows = await byEvent(col, eventId);

@@ -73,6 +73,7 @@ on('DELETE', '/events/:id/guests/:gid', (m) => guests.deleteGuests(m[1], [m[2]])
 
 // passes & designs
 on('GET', '/events/:id/passes', (m, _b, p) => passes.listPasses(m[1], p));
+on('GET', '/events/:id/batches', (m, _b, p) => passes.listBatches(m[1], p));
 on('POST', '/events/:id/passes/batch', (m, b) => passes.issueBatch(m[1], b));
 on('POST', '/events/:id/passes/issue-bundle', (m, b) => passes.issueBundle(m[1], b));
 on('POST', '/events/:id/passes/bulk-qr', (m, b) => passes.bulkQr(m[1], b));
@@ -105,6 +106,8 @@ on('GET', '/events/:id/invites', (m) => invites.getInvites(m[1]));
 on('PUT', '/events/:id/invites/settings', (m, b) => invites.saveInviteSettings(m[1], b));
 on('POST', '/events/:id/invites/status', (m, b) => invites.setInviteStatus(m[1], b));
 on('POST', '/events/:id/invites/regenerate-link', (m) => invites.regenerateLink(m[1]));
+on('POST', '/events/:id/invites/disable', (m) => invites.disableInviteLink(m[1]));
+on('POST', '/events/:id/invites/delete', (m) => invites.deleteInviteLink(m[1]));
 on('GET', '/events/:id/invites/registrations', (m, _b, p) => invites.listRegistrations(m[1], p));
 on('POST', '/events/:id/invites/registrations', (m, b) => invites.adminCreateRegistration(m[1], b));
 on('GET', '/events/:id/invites/registrations/:rid', (m) => invites.registrationDetail(m[1], m[2]));

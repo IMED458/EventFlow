@@ -342,3 +342,46 @@ test('download / share marks are stored on tickets', async () => {
   assert.equal(p1.shared_via, 'WhatsApp');
   await logout();
 });
+
+test('3500-ticket batch: real count, full list numbered 1..3500', async () => {
+  await loginAs(ADMIN);
+  const big = await call('POST', `/events/${eventId}/passes/batch`, { categoryId: '__invites__', quantity: 3500, batchName: 'Big' });
+  assert.equal(big.issuedCount, 3500);
+  const batches = await call('GET', `/events/${eventId}/batches`);
+  assert.equal(batches.batches.find((b: any) => b.id === big.batchId).count, 3500);
+  const list = await call('GET', `/events/${eventId}/passes?batchId=${big.batchId}`);
+  assert.equal(list.passes.length, 3500);
+  assert.deepEqual(list.passes.slice(0, 3).map((p: any) => p.batch_index), [1, 2, 3]);
+  assert.equal(list.passes[3499].batch_index, 3500);
+  const all = await call('GET', `/events/${eventId}/passes`);
+  assert.ok(all.total >= 3500);
+  await logout();
+});
+
+test('invite link: cancel keeps invitations valid, delete removes link and its invitations', async () => {
+  await loginAs(ADMIN);
+  const ev = await call('POST', '/events', { name: 'Link Event', venueName: 'Hall', startAt: '2030-08-01T19:00', endAt: '2030-08-02T01:00', totalCapacity: 100, hasVip: false });
+  const id = ev.event.id;
+  const s = await call('PUT', `/events/${id}/invites/settings`, { enabled: true, totalLimit: 50, maxPerPhone: 3 });
+  await logout();
+  const reg = await call('POST', `/public/invite/${s.settings.token}/start`, { firstName: 'ა', lastName: 'ბ', phone: '599777666', quantity: 2 });
+  await loginAs(ADMIN);
+  const detail = await call('GET', `/events/${id}/invites/registrations/${reg.result.registrationId}`);
+  const qr = (await call('GET', `/events/${id}/passes/${detail.passes[0].id}/qr`)).qrToken;
+
+  // cancel: link dead, invitation still scans
+  await call('POST', `/events/${id}/invites/disable`);
+  await expectError(call('GET', `/public/invite/${s.settings.token}`), 'LINK_NOT_FOUND');
+  assert.equal((await call('POST', '/checkin/verify', { code: qr })).canAdmit, true);
+  // turn it on again → same link works
+  await call('PUT', `/events/${id}/invites/settings`, { enabled: true, totalLimit: 50, maxPerPhone: 3 });
+  assert.equal((await call('GET', `/public/invite/${s.settings.token}`)).event.availability, 'open');
+
+  // delete: link, registrations and their invitations are gone
+  const del = await call('POST', `/events/${id}/invites/delete`);
+  assert.equal(del.deleted, 2);
+  await expectError(call('GET', `/public/invite/${s.settings.token}`), 'LINK_NOT_FOUND');
+  assert.equal((await call('POST', '/checkin/verify', { code: qr })).status, 'INVALID');
+  assert.equal((await call('GET', `/events/${id}/invites`)).settings.token, null);
+  await logout();
+});

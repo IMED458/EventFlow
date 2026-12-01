@@ -308,7 +308,7 @@ export async function saveInviteSettings(eventId: string, body: Row) {
     updated_at: nowIso(),
   };
   ops.push((b) => b.set(ref(C.invites, eventId), data));
-  if (!inv?.token) ops.push((b) => b.set(ref(C.inviteLinks, token), { event_id: eventId, created_at: nowIso() }));
+  if (Boolean(body.enabled)) ops.push((b) => b.set(ref(C.inviteLinks, token), { event_id: eventId, created_at: nowIso() }));
   ops.push(auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'INVITE_SETTINGS_UPDATED', targetType: 'event', targetId: eventId, after: body }));
   await commitInChunks(ops);
   invalidateStats(eventId);
@@ -619,3 +619,45 @@ export async function adminEdit(eventId: string, regId: string, body: Row) {
 }
 
 export { limit };
+
+
+/** Cancel the link: it stops opening at once; invitations already issued stay valid. Can be turned on again. */
+export async function disableInviteLink(eventId: string) {
+  const u = await requirePerm('event:edit');
+  await assertEventAccess(u, eventId);
+  const inv = await getRow(C.invites, eventId);
+  if (!inv) throw new ApiError(404, 'NOT_CONFIGURED', 'ლინკი არ არსებობს');
+  await commitInChunks([
+    (b) => b.update(ref(C.invites, eventId), { enabled: false, updated_at: nowIso() }),
+    (b) => b.delete(ref(C.inviteLinks, String(inv.token))),
+    auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'INVITE_LINK_DISABLED', targetType: 'event', targetId: eventId }),
+  ]);
+  return overview(eventId);
+}
+
+/**
+ * Delete the link completely, together with every registration and every
+ * invitation (QR) issued through it and their entry records.
+ */
+export async function deleteInviteLink(eventId: string) {
+  const u = await requirePerm('event:edit');
+  await assertEventAccess(u, eventId);
+  const inv = await getRow(C.invites, eventId);
+  if (!inv) throw new ApiError(404, 'NOT_CONFIGURED', 'ლინკი არ არსებობს');
+  const regs = await byEvent(C.registrations, eventId);
+  const passIds = new Set<string>(regs.flatMap((r) => (r.pass_ids || []) as string[]));
+  if (inv.category_id) (await byEvent(C.passes, eventId, where('category_id', '==', inv.category_id))).forEach((p) => passIds.add(p.id));
+  const ops: Array<(b: WriteBatch) => void> = [];
+  passIds.forEach((id) => ops.push((b) => b.delete(ref(C.passes, id))));
+  regs.forEach((r) => ops.push((b) => b.delete(ref(C.registrations, r.id))));
+  for (const col of [C.admissions, C.scanAttempts, C.zoneLogs]) {
+    (await byEvent(col, eventId)).filter((r) => passIds.has(r.pass_id)).forEach((r) => ops.push((b) => b.delete(ref(col, r.id))));
+  }
+  if (inv.token) ops.push((b) => b.delete(ref(C.inviteLinks, String(inv.token))));
+  if (inv.category_id) ops.push((b) => b.delete(ref(C.categories, String(inv.category_id))));
+  ops.push((b) => b.delete(ref(C.invites, eventId)));
+  ops.push(auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'INVITE_LINK_DELETED', targetType: 'event', targetId: eventId, after: { invitations: passIds.size, registrations: regs.length } }));
+  await commitInChunks(ops);
+  invalidateStats(eventId);
+  return { deleted: passIds.size, registrations: regs.length };
+}

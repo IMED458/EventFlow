@@ -2,7 +2,7 @@ import QRCode from 'qrcode';
 import { WriteBatch, increment, limit, where } from 'firebase/firestore';
 import { requirePerm } from '../session';
 import { invalidateStats } from '../stats';
-import { C, Row, auditOp, byEvent, commitInChunks, getMany, getRow, listRows, ref } from '../store';
+import { C, Row, auditOp, byEvent, commitInChunks, countWhere, getMany, getRow, listNewest, listRows, ref } from '../store';
 import { ApiError, genId, newQrToken, nowIso, searchTokens, sha256Hex } from '../util';
 import { assertEventAccess, presetTemplateOps } from './events';
 import { ensureInvitesCategory, issuePasses, newPassDoc } from './guests';
@@ -48,10 +48,42 @@ export async function listPasses(eventId: string, params?: URLSearchParams) {
     const rows = await byEvent(C.passes, eventId, ...cons);
     return { ids: rows.sort((a, b) => String(a.ticket_number).localeCompare(String(b.ticket_number))).map((r) => r.id) };
   }
-  const rows = (await byEvent(C.passes, eventId, limit(1500)))
-    .sort((a, b) => String(b.issued_at).localeCompare(String(a.issued_at)))
-    .slice(0, 500);
-  return { passes: await decoratePasses(rows) };
+  // one batch: all of its tickets, in their 1..N order
+  if (params?.get('batchId')) {
+    const rows = (await byEvent(C.passes, eventId, where('batch_id', '==', String(params.get('batchId')))))
+      .sort((a, b) => Number(a.batch_index || 0) - Number(b.batch_index || 0) || String(a.ticket_number).localeCompare(String(b.ticket_number)));
+    return { passes: await decoratePasses(rows), total: rows.length };
+  }
+  // everything: newest first, a page at a time (an event can have many thousands)
+  const max = Math.min(5000, Math.max(50, Number(params?.get('limit') || 500)));
+  const [rows, total] = await Promise.all([listNewest(C.passes, [where('event_id', '==', eventId)], 'issued_at', max), countWhere(C.passes, where('event_id', '==', eventId))]);
+  return { passes: await decoratePasses(rows), total };
+}
+
+/** Batches of an event with their real sizes. */
+export async function listBatches(eventId: string, params?: URLSearchParams) {
+  const u = await requirePerm('pass:view');
+  await assertEventAccess(u, eventId);
+  const docs = await byEvent(C.batches, eventId);
+  // batches made before batch records existed: register them once (name + date from one of their tickets)
+  const known = new Set(docs.map((d) => d.id));
+  const missing = String(params?.get('ids') || '').split(',').filter((id) => id && !known.has(id)).slice(0, 30);
+  for (const id of missing) {
+    const sample = await listRows(C.passes, where('event_id', '==', eventId), where('batch_id', '==', id), limit(1));
+    if (!sample[0]) continue;
+    const doc = { event_id: eventId, name: String(sample[0].batch_name || id), category_id: sample[0].category_id, created_at: String(sample[0].issued_at || nowIso()), backfilled: true };
+    await commitInChunks([(b) => b.set(ref(C.batches, id), doc)]);
+    docs.push({ id, ...doc });
+  }
+  const batches = await Promise.all(
+    docs.map(async (b) => ({
+      id: b.id,
+      name: String(b.name || b.id),
+      created_at: String(b.created_at || ''),
+      count: await countWhere(C.passes, where('event_id', '==', eventId), where('batch_id', '==', b.id)),
+    }))
+  );
+  return { batches: batches.filter((b) => b.count > 0).sort((a, b) => b.created_at.localeCompare(a.created_at)) };
 }
 
 export async function issueBatch(eventId: string, body: Row) {
@@ -73,8 +105,9 @@ export async function issueBatch(eventId: string, body: Row) {
       allowReentry: Number(cat.allow_reentry) === 1, templateId: body.templateId !== undefined ? body.templateId : cat.template_id ?? null,
       issuedBy: u.id, notes: body.notes,
     });
-    return { ...doc, batch_id: batchId, batch_name: batchName };
+    return { ...doc, batch_id: batchId, batch_name: batchName, batch_index: i + 1 };
   }, u.id);
+  await commitInChunks([(b) => b.set(ref(C.batches, batchId), { event_id: eventId, name: batchName, count: created.length, category_id: String(body.categoryId), created_by: u.id, created_at: nowIso() })]);
   await commitInChunks([auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'PASS_BATCH_ISSUED', targetType: 'ticket_category', targetId: String(body.categoryId), after: { quantity: qty, passType: body.passType, batchId, batchName } })]);
   return { allocationId: batchId, batchId, batchName, issuedCount: created.length, passes: created.map((p) => ({ id: p.id, ticketNumber: p.ticket_number, guestId: p.guest_id })) };
 }
@@ -338,6 +371,7 @@ export async function deleteAllPasses(eventId: string, body: Row) {
       ops.push((b) => b.delete(ref(col, r.id)));
     });
   }
+  if (!categoryId) (await byEvent(C.batches, eventId)).forEach((b) => ops.push((bt) => bt.delete(ref(C.batches, b.id))));
   const inv = await getRow(C.invites, eventId);
   if (!categoryId || categoryId === inv?.category_id) {
     const regs = await byEvent(C.registrations, eventId);
