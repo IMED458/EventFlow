@@ -1,7 +1,7 @@
 // Where the EventFlow API (Cloudflare Worker + D1) lives.
 // Production: the deployed Worker. Local dev / tests: VITE_API_URL or EVENTFLOW_API.
 
-export const PROD_API = 'https://eventflow-api.workers.dev';
+export const PROD_API = 'https://eventflow-api.eventflow-ge.workers.dev';
 
 export function apiBase(): string {
   if (typeof process !== 'undefined' && process.env?.EVENTFLOW_API) return process.env.EVENTFLOW_API.replace(/\/+$/, '');
