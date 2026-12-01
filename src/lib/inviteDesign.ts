@@ -130,3 +130,47 @@ export async function renderPassPng(
   });
   return canvas.toDataURL('image/png');
 }
+
+/** Renders passes on their designs as PNG files (for "save to gallery" / separate images). */
+export async function renderPassFiles(
+  items: Array<{ pass: Record<string, any>; qrDataUrl: string }>,
+  templates: InvitationTemplate[],
+  fallbackTemplateId: string | null,
+  nameFor: (pass: Record<string, any>) => string,
+  onEach?: (done: number) => void,
+  signal?: AbortSignal
+): Promise<File[]> {
+  const { renderInvitationToCanvas } = await import('./invitationRenderer');
+  const canvas = document.createElement('canvas');
+  const files: File[] = [];
+  for (let i = 0; i < items.length; i++) {
+    if (signal?.aborted) throw new DOMException('Download stopped', 'AbortError');
+    const it = items[i];
+    const tpl = templates.find((t) => t.id === it.pass.template_id) || templates.find((t) => t.id === fallbackTemplateId) || fallbackInviteTemplate();
+    await renderInvitationToCanvas(canvas, tpl, {
+      id: it.pass.id,
+      ticket_number: it.pass.ticket_number,
+      guest_name: it.pass.guest_name || null,
+      category_name: it.pass.category_name || '',
+      event_name: it.pass.event_name || '',
+      start_at: it.pass.start_at || '',
+      venue_name: it.pass.venue_name || '',
+      allowed_admissions: Number(it.pass.allowed_admissions || 1),
+      qrDataUrl: it.qrDataUrl,
+    });
+    // toDataURL is synchronous and much faster than toBlob on many phones
+    const bin = atob(canvas.toDataURL('image/png').split(',')[1]);
+    const bytes = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+    files.push(new File([bytes], nameFor(it.pass), { type: 'image/png' }));
+    if (i % 10 === 9) await new Promise((r) => setTimeout(r, 0)); // keep the page responsive
+    onEach?.(i + 1);
+  }
+  return files;
+}
+
+/** iPhone / iPad: images reach Photos only through the share sheet ("Save Images"). */
+export function isIOS(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}

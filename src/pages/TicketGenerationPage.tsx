@@ -4,7 +4,7 @@ import { useApp } from '../contexts/AppContext';
 import { InvitationTemplate } from '../lib/invitationRenderer';
 import { TicketDesignGenerator } from '../components/TicketDesignGenerator';
 import { PassDesignPreviewModal } from '../components/PassDesignPreviewModal';
-import { downloadDesignedPasses } from '../lib/inviteDesign';
+import { downloadDesignedPasses, isIOS, renderPassFiles } from '../lib/inviteDesign';
 import { ShareTicketModal, buildTicketFile, canShareFiles } from '../components/ShareTicketModal';
 import { num } from '../lib/num';
 
@@ -30,7 +30,10 @@ export const TicketGenerationPage: React.FC = () => {
   const [sharePass, setSharePass] = useState<Record<string, any> | null>(null);
   const [downloading, setDownloading] = useState<{ done: number; total: number } | null>(null);
   const downloadAbort = useRef<AbortController | null>(null);
-  const stopDownload = () => downloadAbort.current?.abort();
+  const stopDownload = () => {
+    downloadAbort.current?.abort();
+    if (galleryRef.current) finishGallery('stop');
+  };
 
   const [batchForm, setBatchForm] = useState({
     categoryId: '',
@@ -182,7 +185,8 @@ export const TicketGenerationPage: React.FC = () => {
    * the selection is downloaded; parts are numbered (e.g. _0001-0250.zip).
    */
   const PART = 250;
-  const downloadPasses = async (ids: string[], wholeBatchId = '', numbers?: number[], label = 'tickets') => {
+  const downloadPasses = async (ids: string[], wholeBatchId = '', numbers?: number[], label = 'tickets', format: 'zip' | 'png' = 'zip') => {
+    if (format === 'png' && ids.length > 1) return downloadPngs(ids, wholeBatchId, numbers);
     if (!selectedEventId || ids.length === 0 || downloading) return;
     setDownloading({ done: 0, total: ids.length });
     const controller = new AbortController();
@@ -226,6 +230,116 @@ export const TicketGenerationPage: React.FC = () => {
     }
   };
 
+  /**
+   * PNG mode. iPhone: the images go to Photos through the share sheet
+   * ("Save Images"); iOS needs a tap for every group, so they come GROUP at a
+   * time. Other phones / computers: each PNG is downloaded (Android shows them
+   * in the gallery's Download album).
+   */
+  const GROUP = 50;
+  const [galleryAsk, setGalleryAsk] = useState<{ from: number; to: number; total: number; count: number; failed?: boolean } | null>(null);
+  const galleryRef = useRef<{ files: File[]; resolve: (r: 'saved' | 'skip' | 'stop') => void } | null>(null);
+  const waitForGalleryTap = (files: File[], from: number, to: number, total: number) =>
+    new Promise<'saved' | 'skip' | 'stop'>((resolve) => {
+      galleryRef.current = { files, resolve };
+      setGalleryAsk({ from, to, total, count: files.length });
+    });
+  const finishGallery = (r: 'saved' | 'skip' | 'stop') => {
+    const g = galleryRef.current;
+    galleryRef.current = null;
+    setGalleryAsk(null);
+    g?.resolve(r);
+  };
+  const saveGroupToPhotos = async () => {
+    const g = galleryRef.current;
+    if (!g) return;
+    try {
+      await navigator.share({ files: g.files });
+      finishGallery('saved');
+    } catch (err) {
+      // cancelled or refused: keep the window open so the group can be tried again
+      if ((err as Error)?.name !== 'AbortError') setGalleryAsk((a) => (a ? { ...a, failed: true } : a));
+    }
+  };
+
+  const downloadPngs = async (ids: string[], wholeBatchId = '', numbers?: number[]) => {
+    if (!selectedEventId || ids.length === 0 || downloading) return;
+    const viaShare = isIOS() && typeof navigator.canShare === 'function' && navigator.canShare({ files: [new File([''], 't.png', { type: 'image/png' })] });
+    setDownloading({ done: 0, total: ids.length });
+    const controller = new AbortController();
+    downloadAbort.current = controller;
+    const pad = (n: number) => String(n).padStart(4, '0');
+    const saved: string[] = [];
+    const marks: Promise<unknown>[] = [];
+    let skipped = 0;
+    try {
+      for (let i = 0; i < ids.length; i += GROUP) {
+        if (controller.signal.aborted) throw new DOMException('Download stopped', 'AbortError');
+        const slice = ids.slice(i, i + GROUP);
+        const part = await apiFetch<{ items: Array<{ pass: Record<string, any>; qrDataUrl: string }> }>(`/events/${selectedEventId}/passes/bulk-qr`, {
+          method: 'POST',
+          body: JSON.stringify({ passIds: slice }),
+        });
+        const files = await renderPassFiles(
+          part.items,
+          templates,
+          batchForm.templateId || null,
+          (p) => `${p.batch_index ? `${pad(Number(p.batch_index))}_` : ''}${p.ticket_number}.png`,
+          (n) => setDownloading({ done: i + n, total: ids.length }),
+          controller.signal
+        );
+        const groupIds = part.items.map((it) => String(it.pass.id));
+        if (viaShare) {
+          const from = numbers ? numbers[i] : i + 1;
+          const to = numbers ? numbers[Math.min(ids.length, i + GROUP) - 1] : Math.min(ids.length, i + GROUP);
+          const r = await waitForGalleryTap(files, from, to, ids.length);
+          if (r === 'stop') {
+            controller.abort();
+            throw new DOMException('Download stopped', 'AbortError');
+          }
+          if (r === 'skip') {
+            skipped += files.length;
+            continue;
+          }
+        } else {
+          for (const f of files) {
+            const url = URL.createObjectURL(f);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = f.name;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 10_000);
+            await new Promise((r) => setTimeout(r, 250));
+          }
+        }
+        saved.push(...groupIds);
+        marks.push(markPasses(groupIds, 'download'));
+      }
+      await Promise.all(marks);
+      showToast(
+        lang === 'ka'
+          ? `${viaShare ? 'ფოტოებში შენახულია' : 'გადმოწერილია'} ${saved.length} ბილეთი${skipped ? ` (${skipped} გამოტოვებული)` : ''}`
+          : `${viaShare ? 'Saved to Photos' : 'Downloaded'}: ${saved.length} tickets${skipped ? ` (${skipped} skipped)` : ''}`,
+        'success'
+      );
+      if (wholeBatchId && !skipped) await markPasses([], 'download', undefined, [wholeBatchId]);
+      if (sent) await load();
+    } catch (err) {
+      await Promise.all(marks);
+      if (controller.signal.aborted) showToast(lang === 'ka' ? `შეჩერდა (${saved.length} ბილეთი უკვე შენახულია)` : `Stopped (${saved.length} tickets already saved)`, 'info');
+      else showToast(err instanceof Error ? err.message : 'Download failed', 'error');
+      if (sent) void load();
+    } finally {
+      if (galleryRef.current) finishGallery('stop');
+      downloadAbort.current = null;
+      setDownloading(null);
+    }
+  };
+
+  // Every multi-ticket download first asks: one ZIP file, or separate PNG images (gallery)?
+  const [formatAsk, setFormatAsk] = useState<{ count: number; go: (f: 'zip' | 'png') => void } | null>(null);
+  const askFormat = (count: number, go: (f: 'zip' | 'png') => void) => setFormatAsk({ count, go });
+
   const deleteAll = () =>
     confirmAction({
       title: lang === 'ka' ? 'ყველა ბილეთის წაშლა' : 'Delete all tickets',
@@ -243,10 +357,10 @@ export const TicketGenerationPage: React.FC = () => {
       },
     });
 
-  const downloadAllActive = async () => {
+  const downloadAllActive = async (format: 'zip' | 'png' = 'zip') => {
     const res = await apiFetch<{ ids: string[] }>(`/events/${selectedEventId}/passes?ids=active${sent ? `&filter=${sent}` : ''}`);
     if (!res.ids.length) return showToast(lang === 'ka' ? 'ასეთი ბილეთი აღარ დარჩა' : 'No such tickets left', 'info');
-    await downloadPasses(res.ids, '', undefined, sent === 'unsent' ? 'not_sent' : 'all_tickets');
+    await downloadPasses(res.ids, '', undefined, sent === 'unsent' ? 'not_sent' : 'all_tickets', format);
   };
 
   const handlePreviewQr = async (p: Record<string, any>) => {
@@ -309,7 +423,7 @@ export const TicketGenerationPage: React.FC = () => {
   const visiblePasses = passes;
   const numberOf = (p: Record<string, any>, i: number) => (batchFilter && p.batch_index ? Number(p.batch_index) : i + 1);
   /** A batch, all of it or only numbers from..to (both included). */
-  const downloadBatch = async (batchId: string, from?: number, to?: number) => {
+  const downloadBatch = async (batchId: string, from?: number, to?: number, format: 'zip' | 'png' = 'zip') => {
     const res = await apiFetch<{ ids: string[]; numbers: number[] }>(`/events/${selectedEventId}/passes?ids=active&batchId=${encodeURIComponent(batchId)}${sent ? `&filter=${sent}` : ''}`);
     const name = batches.find((b) => b.id === batchId)?.name || lastBatch?.name || 'batch';
     const lo = from && from > 0 ? from : 1;
@@ -317,7 +431,7 @@ export const TicketGenerationPage: React.FC = () => {
     const keep = res.ids.map((id, i) => ({ id, n: res.numbers[i] })).filter((x) => x.n >= lo && x.n <= hi);
     if (!keep.length) return showToast(lang === 'ka' ? 'ამ დიაპაზონში ბილეთი არ არის' : 'No tickets in this range', 'error');
     const whole = !sent && keep.length === res.ids.length;
-    await downloadPasses(keep.map((x) => x.id), whole ? batchId : '', keep.map((x) => x.n), name);
+    await downloadPasses(keep.map((x) => x.id), whole ? batchId : '', keep.map((x) => x.n), name, format);
   };
   const [range, setRange] = useState({ from: '', to: '' });
 
@@ -454,9 +568,9 @@ export const TicketGenerationPage: React.FC = () => {
               <span className="text-sm font-semibold text-emerald-800 dark:text-emerald-300">
                 {lang === 'ka' ? `„${lastBatch.name}“ — შეიქმნა ${lastBatch.label} ბილეთი, თითოეულს თავისი QR კოდი აქვს. ცხრილში მწვანედ ჩანს.` : `“${lastBatch.name}” — ${lastBatch.label} tickets created, each with its own QR. Highlighted in green below.`}
               </span>
-              <button type="button" disabled={Boolean(downloading)} onClick={() => downloadBatch(lastBatch.batchId)} className="btn-primary min-h-10">
+              <button type="button" disabled={Boolean(downloading)} onClick={() => askFormat(lastBatch.ids.length, (f) => downloadBatch(lastBatch.batchId, undefined, undefined, f))} className="btn-primary min-h-10">
                 <ImageDown className="h-4 w-4" />
-                {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : lang === 'ka' ? 'ყველას გადმოწერა (PNG)' : 'Download all (PNG)'}
+                {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : lang === 'ka' ? 'ყველას გადმოწერა' : 'Download all'}
               </button>
             </div>
           )}
@@ -497,7 +611,7 @@ export const TicketGenerationPage: React.FC = () => {
           </select>
           {batchFilter && can('pass:issue') && (
             <>
-              <button type="button" disabled={Boolean(downloading)} onClick={() => downloadBatch(batchFilter)} className="btn-primary min-h-9 px-3 text-xs">
+              <button type="button" disabled={Boolean(downloading)} onClick={() => askFormat(passTotal, (f) => downloadBatch(batchFilter, undefined, undefined, f))} className="btn-primary min-h-9 px-3 text-xs">
                 <ImageDown className="h-3.5 w-3.5" />
                 {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : sent === 'unsent' ? (lang === 'ka' ? `გადმოუწერელი და გაუზიარებელი — გადმოწერა (${passTotal})` : `Download not sent yet (${passTotal})`) : lang === 'ka' ? `პარტიის ყველა ბილეთის გადმოწერა (${passTotal})` : `Download whole batch (${passTotal})`}
               </button>
@@ -521,7 +635,11 @@ export const TicketGenerationPage: React.FC = () => {
                 <button
                   type="button"
                   disabled={Boolean(downloading)}
-                  onClick={() => downloadBatch(batchFilter, Number(range.from) || 1, Number(range.to) || passTotal)}
+                  onClick={() => {
+                    const lo = Number(range.from) || 1;
+                    const hi = Number(range.to) || passTotal;
+                    askFormat(Math.max(0, hi - lo + 1), (f) => downloadBatch(batchFilter, lo, hi, f));
+                  }}
                   className="btn-secondary min-h-8 px-2 text-xs"
                 >
                   <Download className="h-3.5 w-3.5" />
@@ -537,9 +655,9 @@ export const TicketGenerationPage: React.FC = () => {
             </button>
           )}
           {can('pass:issue') && (
-            <button type="button" disabled={Boolean(downloading)} onClick={downloadAllActive} className="btn-secondary min-h-9 px-3 text-xs">
+            <button type="button" disabled={Boolean(downloading)} onClick={() => askFormat(0, (f) => downloadAllActive(f))} className="btn-secondary min-h-9 px-3 text-xs">
               <Download className="h-3.5 w-3.5" />
-              {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : sent === 'unsent' ? (lang === 'ka' ? 'ყველა გადმოუწერელის გადმოწერა (PNG)' : 'Download all not sent (PNG)') : lang === 'ka' ? 'ყველა აქტიურის გადმოწერა (PNG)' : 'Download all active (PNG)'}
+              {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : sent === 'unsent' ? (lang === 'ka' ? 'ყველა გადმოუწერელის გადმოწერა' : 'Download all not sent') : lang === 'ka' ? 'ყველა აქტიურის გადმოწერა' : 'Download all active'}
             </button>
           )}
           </div>
@@ -719,6 +837,68 @@ export const TicketGenerationPage: React.FC = () => {
           </div>
         )}
       </div>
+
+      {formatAsk && (
+        <div className="fixed inset-0 z-[60] flex items-end justify-center bg-slate-950/50 p-3 sm:items-center" onClick={() => setFormatAsk(null)}>
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl dark:bg-slate-900" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-base font-bold">{lang === 'ka' ? 'როგორ გადმოვწერო?' : 'How to download?'}</h3>
+            {formatAsk.count > 0 && <p className="mt-1 text-xs text-slate-500">{lang === 'ka' ? `${formatAsk.count} ბილეთი` : `${formatAsk.count} tickets`}</p>}
+            <div className="mt-4 grid gap-2">
+              <button type="button" className="btn-primary min-h-12 justify-start" onClick={() => { const go = formatAsk.go; setFormatAsk(null); go('zip'); }}>
+                <Download className="h-4 w-4" />
+                <span className="text-left">
+                  <span className="block font-bold">ZIP</span>
+                  <span className="block text-[11px] font-normal opacity-80">{lang === 'ka' ? 'ყველა ერთ ფაილში (დიდი პარტია — 250-იან ნაწილებად)' : 'All in one file (big batches in parts of 250)'}</span>
+                </span>
+              </button>
+              <button type="button" className="btn-secondary min-h-12 justify-start" onClick={() => { const go = formatAsk.go; setFormatAsk(null); go('png'); }}>
+                <ImageDown className="h-4 w-4" />
+                <span className="text-left">
+                  <span className="block font-bold">PNG — {lang === 'ka' ? 'გალერეაში' : 'to gallery'}</span>
+                  <span className="block text-[11px] font-normal opacity-80">
+                    {isIOS()
+                      ? lang === 'ka' ? `ცალ-ცალკე სურათებად „ფოტოებში“ — ${GROUP}-${GROUP} ერთ შეხებაზე` : `Separate images into Photos — ${GROUP} per tap`
+                      : lang === 'ka' ? 'ცალ-ცალკე სურათებად (ტელეფონზე გალერეაში ჩანს)' : 'Separate images (appear in the phone gallery)'}
+                  </span>
+                </span>
+              </button>
+              <button type="button" className="min-h-10 text-sm font-semibold text-slate-500" onClick={() => setFormatAsk(null)}>
+                {lang === 'ka' ? 'გაუქმება' : 'Cancel'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {galleryAsk && (
+        <div className="fixed inset-0 z-[70] flex items-end justify-center bg-slate-950/50 p-3 sm:items-center">
+          <div className="w-full max-w-sm rounded-2xl bg-white p-5 shadow-2xl dark:bg-slate-900">
+            <h3 className="text-base font-bold">{lang === 'ka' ? 'შენახვა „ფოტოებში“' : 'Save to Photos'}</h3>
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+              {lang === 'ka'
+                ? `№ ${galleryAsk.from}–${galleryAsk.to} (${galleryAsk.count} სურათი, სულ ${galleryAsk.total}-დან). დააჭირეთ ღილაკს და გახსნილ ფანჯარაში აირჩიეთ „Save Images“ / „სურათების შენახვა“.`
+                : `№ ${galleryAsk.from}–${galleryAsk.to} (${galleryAsk.count} images of ${galleryAsk.total}). Tap the button, then choose “Save Images”.`}
+            </p>
+            {galleryAsk.failed && (
+              <p className="mt-2 text-xs font-semibold text-red-600">{lang === 'ka' ? 'ვერ გაიხსნა — სცადეთ კიდევ ერთხელ' : 'Could not open — try again'}</p>
+            )}
+            <div className="mt-4 grid gap-2">
+              <button type="button" className="btn-primary min-h-12" onClick={saveGroupToPhotos}>
+                <ImageDown className="h-4 w-4" />
+                {lang === 'ka' ? `შენახვა (${galleryAsk.count} სურათი)` : `Save (${galleryAsk.count} images)`}
+              </button>
+              <div className="grid grid-cols-2 gap-2">
+                <button type="button" className="btn-secondary min-h-10 text-xs" onClick={() => finishGallery('skip')}>
+                  {lang === 'ka' ? 'გამოტოვება' : 'Skip'}
+                </button>
+                <button type="button" className="btn-secondary min-h-10 text-xs text-red-600" onClick={() => finishGallery('stop')}>
+                  {lang === 'ka' ? 'შეჩერება' : 'Stop'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       <ShareTicketModal
         pass={sharePass}
