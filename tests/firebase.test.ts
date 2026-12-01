@@ -315,3 +315,16 @@ test('event cover, full user editing / deletion, delete all tickets', async () =
   assert.equal(summary.invites.allocated, 0);
   await logout();
 });
+
+test('batches are labelled and can be downloaded on their own', async () => {
+  await loginAs(ADMIN);
+  const a = await call('POST', `/events/${eventId}/passes/batch`, { categoryId: '__invites__', quantity: 4, batchName: 'Instagram' });
+  const b = await call('POST', `/events/${eventId}/passes/batch`, { categoryId: '__invites__', quantity: 3 });
+  assert.notEqual(a.batchId, b.batchId);
+  assert.equal(a.batchName, 'Instagram');
+  const onlyA = await call('GET', `/events/${eventId}/passes?ids=active&batchId=${a.batchId}`);
+  assert.deepEqual([...onlyA.ids].sort(), a.passes.map((p: any) => p.id).sort());
+  const list = await call('GET', `/events/${eventId}/passes`);
+  assert.ok(list.passes.filter((p: any) => p.batch_id === b.batchId).length === 3);
+  await logout();
+});

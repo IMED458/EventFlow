@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Calendar, Edit2, LoaderCircle, MapPin, Plus, Search, Sparkles, Trash2, X } from 'lucide-react';
 import { useApp, EventSummary } from '../contexts/AppContext';
-import { compressImageFile } from '../lib/imageCompress';
+import { cropImageFile } from '../lib/imageCompress';
 import { PageId } from '../components/AppShell';
 
 export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNavigate }) => {
@@ -416,8 +416,8 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div className="sm:col-span-2">
-                <span className="block text-xs font-medium mb-1">{lang === 'ka' ? 'ქავერის ფოტო' : 'Cover photo'}</span>
-                <label className="relative flex h-36 cursor-pointer items-center justify-center overflow-hidden rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 text-xs font-semibold text-slate-500 hover:border-indigo-400 dark:border-slate-700 dark:bg-slate-950">
+                <span className="block text-xs font-medium mb-1">{lang === 'ka' ? 'ქავერის ფოტო (1800×600, ავტომატურად მოიჭრება)' : 'Cover photo (1800×600, cropped automatically)'}</span>
+                <label className="relative flex aspect-[3/1] w-full cursor-pointer items-center justify-center overflow-hidden rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 text-xs font-semibold text-slate-500 hover:border-indigo-400 dark:border-slate-700 dark:bg-slate-950">
                   {form.coverImageUrl ? (
                     <img src={form.coverImageUrl} alt="" className="absolute inset-0 h-full w-full object-cover" />
                   ) : null}
@@ -434,7 +434,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                       if (!file) return;
                       setCoverUploading(true);
                       try {
-                        const dataUrl = await compressImageFile(file, { maxSide: 1600, maxBytes: 600_000 });
+                        const dataUrl = await cropImageFile(file, 1800, 600);
                         setForm((f) => ({ ...f, coverImageUrl: dataUrl }));
                       } catch (err) {
                         showToast(err instanceof Error ? err.message : 'Upload failed', 'error');

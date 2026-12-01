@@ -44,6 +44,7 @@ export async function listPasses(eventId: string, params?: URLSearchParams) {
   if (params?.get('ids') === 'active') {
     const cons = [where('status', '==', 'active')];
     if (params.get('categoryId')) cons.push(where('category_id', '==', String(params.get('categoryId'))));
+    if (params.get('batchId')) cons.push(where('batch_id', '==', String(params.get('batchId'))));
     const rows = await byEvent(C.passes, eventId, ...cons);
     return { ids: rows.sort((a, b) => String(a.ticket_number).localeCompare(String(b.ticket_number))).map((r) => r.id) };
   }
@@ -61,17 +62,21 @@ export async function issueBatch(eventId: string, body: Row) {
   if (!body.categoryId || !(qty >= 1 && qty <= 5000)) throw new ApiError(400, 'VALIDATION', 'რაოდენობა 1-დან 5000-მდე (ერთ პარტიაში)');
   const guestIds: string[] = Array.isArray(body.guestIds) ? body.guestIds : [];
   const guests = await getMany(C.guests, guestIds);
+  // every batch is labelled, so its tickets can be found, shown and downloaded together later
+  const batchId = genId('batch');
+  const batchName = String(body.batchName || '').trim() || `პარტია ${new Date().toLocaleString('ka-GE', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`;
   const created = await issuePasses(eventId, String(body.categoryId), qty, async (cat, i) => {
     const gid = guestIds[i] || null;
-    return newPassDoc({
+    const doc = await newPassDoc({
       eventId, categoryId: cat.id, guestId: gid, holderName: gid ? String(guests.get(gid)?.full_name || '') : '',
       passType: String(body.passType || 'unnamed_ticket'), allowed: Math.max(1, Number(body.allowedAdmissionsPerPass || 1)),
       allowReentry: Number(cat.allow_reentry) === 1, templateId: body.templateId !== undefined ? body.templateId : cat.template_id ?? null,
       issuedBy: u.id, notes: body.notes,
     });
+    return { ...doc, batch_id: batchId, batch_name: batchName };
   }, u.id);
-  await commitInChunks([auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'PASS_BATCH_ISSUED', targetType: 'ticket_category', targetId: String(body.categoryId), after: { quantity: qty, passType: body.passType } })]);
-  return { allocationId: genId('alloc'), issuedCount: created.length, passes: created.map((p) => ({ id: p.id, ticketNumber: p.ticket_number, guestId: p.guest_id })) };
+  await commitInChunks([auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'PASS_BATCH_ISSUED', targetType: 'ticket_category', targetId: String(body.categoryId), after: { quantity: qty, passType: body.passType, batchId, batchName } })]);
+  return { allocationId: batchId, batchId, batchName, issuedCount: created.length, passes: created.map((p) => ({ id: p.id, ticketNumber: p.ticket_number, guestId: p.guest_id })) };
 }
 
 /** 1..100 passes for one recipient (or unnamed), returned with QR images ready to render. */

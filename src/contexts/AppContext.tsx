@@ -375,6 +375,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
                   try {
                     await confirmState.onConfirm();
                     setConfirmState(null);
+                  } catch (err) {
+                    // never fail silently: show why the action did not go through
+                    console.error(err);
+                    showToast(err instanceof Error ? err.message : String(err), 'error');
                   } finally {
                     setConfirmBusy(false);
                   }

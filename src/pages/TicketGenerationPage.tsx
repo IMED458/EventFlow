@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Ban, CheckCircle2, Download, ImageDown, QrCode, RefreshCw, Sparkles, Ticket, Trash2, UserPlus, X } from 'lucide-react';
+import { Ban, CheckCircle2, Download, ImageDown, QrCode, RefreshCw, Share2, Sparkles, Ticket, Trash2, UserPlus, X } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { InvitationTemplate } from '../lib/invitationRenderer';
 import { TicketDesignGenerator } from '../components/TicketDesignGenerator';
 import { PassDesignPreviewModal } from '../components/PassDesignPreviewModal';
 import { downloadDesignedPasses } from '../lib/inviteDesign';
+import { ShareTicketModal } from '../components/ShareTicketModal';
 
 export const TicketGenerationPage: React.FC = () => {
   const { selectedEventId, apiFetch, can, t, lang, showToast, confirmAction, refreshEventContext } = useApp();
@@ -15,7 +16,9 @@ export const TicketGenerationPage: React.FC = () => {
   const [passes, setPasses] = useState<Array<Record<string, any>>>([]);
   const [guests, setGuests] = useState<Array<Record<string, any>>>([]);
   const [issuing, setIssuing] = useState(false);
-  const [lastBatch, setLastBatch] = useState<{ ids: string[]; label: string } | null>(null);
+  const [lastBatch, setLastBatch] = useState<{ ids: string[]; label: string; batchId: string; name: string } | null>(null);
+  const [batchFilter, setBatchFilter] = useState('');
+  const [sharePass, setSharePass] = useState<Record<string, any> | null>(null);
   const [downloading, setDownloading] = useState<{ done: number; total: number } | null>(null);
 
   const [batchForm, setBatchForm] = useState({
@@ -63,19 +66,20 @@ export const TicketGenerationPage: React.FC = () => {
     if (!selectedEventId) return;
     setIssuing(true);
     try {
-      const res = await apiFetch<{ issuedCount: number; passes: Array<{ id: string }> }>(`/events/${selectedEventId}/passes/batch`, {
+      const res = await apiFetch<{ issuedCount: number; batchId: string; batchName: string; passes: Array<{ id: string }> }>(`/events/${selectedEventId}/passes/batch`, {
         method: 'POST',
         body: JSON.stringify({
           ...batchForm,
           templateId: batchForm.templateId || null,
-          batchName: batchForm.batchName || `Batch ${new Date().toLocaleDateString('en-GB')}`,
+          batchName: batchForm.batchName || undefined,
         }),
       });
       showToast(
         lang === 'ka' ? `გენერირებულია ${res.issuedCount} ბილეთი QR კოდით` : `Issued ${res.issuedCount} passes with QR codes`,
         'success'
       );
-      setLastBatch({ ids: res.passes.map((x) => x.id), label: `${res.issuedCount}` });
+      setLastBatch({ ids: res.passes.map((x) => x.id), label: `${res.issuedCount}`, batchId: res.batchId, name: res.batchName });
+      setBatchFilter(res.batchId);
       await Promise.all([load(), refreshEventContext()]);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Batch generation failed', 'error');
@@ -184,6 +188,22 @@ export const TicketGenerationPage: React.FC = () => {
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Error', 'error');
     }
+  };
+
+  // batches = tickets created together by "bulk generation"
+  const batches = Object.values(
+    passes.reduce<Record<string, { id: string; name: string; count: number; at: string }>>((acc, p) => {
+      if (!p.batch_id) return acc;
+      const b = (acc[p.batch_id] ||= { id: p.batch_id, name: p.batch_name || p.batch_id, count: 0, at: p.issued_at || '' });
+      b.count++;
+      if (String(p.issued_at) < b.at) b.at = String(p.issued_at);
+      return acc;
+    }, {})
+  ).sort((a, b) => b.at.localeCompare(a.at));
+  const visiblePasses = batchFilter ? passes.filter((p) => p.batch_id === batchFilter) : passes;
+  const downloadBatch = async (batchId: string) => {
+    const res = await apiFetch<{ ids: string[] }>(`/events/${selectedEventId}/passes?ids=active&batchId=${encodeURIComponent(batchId)}`);
+    await downloadPasses(res.ids);
   };
 
   const selectedCat = categories.find((c) => c.id === batchForm.categoryId);
@@ -300,7 +320,7 @@ export const TicketGenerationPage: React.FC = () => {
           {lastBatch && (
             <div className="flex flex-col gap-2 rounded-xl border border-emerald-200 bg-emerald-50 p-3 dark:border-emerald-900 dark:bg-emerald-950/30 sm:flex-row sm:items-center sm:justify-between">
               <span className="text-sm font-semibold text-emerald-800 dark:text-emerald-300">
-                {lang === 'ka' ? `შეიქმნა ${lastBatch.label} ბილეთი — თითოეულს თავისი QR კოდი აქვს` : `${lastBatch.label} tickets created — each with its own QR`}
+                {lang === 'ka' ? `„${lastBatch.name}“ — შეიქმნა ${lastBatch.label} ბილეთი, თითოეულს თავისი QR კოდი აქვს. ცხრილში მწვანედ ჩანს.` : `“${lastBatch.name}” — ${lastBatch.label} tickets created, each with its own QR. Highlighted in green below.`}
               </span>
               <button type="button" disabled={Boolean(downloading)} onClick={() => downloadPasses(lastBatch.ids)} className="btn-primary min-h-10">
                 <ImageDown className="h-4 w-4" />
@@ -315,10 +335,29 @@ export const TicketGenerationPage: React.FC = () => {
       <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-semibold">
-            {lang === 'ka' ? 'გაცემული ბილეთები და QR საშვები' : 'Issued Passes & QR Credentials'} ({passes.length})
+            {lang === 'ka' ? 'გაცემული ბილეთები და QR საშვები' : 'Issued Passes & QR Credentials'} ({visiblePasses.length})
           </h3>
           {passes.length > 0 && (
           <div className="flex flex-wrap gap-2">
+          {batches.length > 0 && (
+            <select
+              value={batchFilter}
+              onChange={(e) => setBatchFilter(e.target.value)}
+              aria-label={lang === 'ka' ? 'პარტია' : 'Batch'}
+              className="min-h-9 rounded-xl border border-slate-200 bg-white px-3 text-xs font-semibold dark:border-slate-700 dark:bg-slate-900"
+            >
+              <option value="">{lang === 'ka' ? 'ყველა ბილეთი' : 'All tickets'} ({passes.length})</option>
+              {batches.map((b) => (
+                <option key={b.id} value={b.id}>{b.id === lastBatch?.batchId ? '🆕 ' : ''}{b.name} ({b.count})</option>
+              ))}
+            </select>
+          )}
+          {batchFilter && can('pass:issue') && (
+            <button type="button" disabled={Boolean(downloading)} onClick={() => downloadBatch(batchFilter)} className="btn-primary min-h-9 px-3 text-xs">
+              <ImageDown className="h-3.5 w-3.5" />
+              {downloading ? `${Math.round((downloading.done / downloading.total) * 100)}%` : lang === 'ka' ? 'პარტიის ყველა ბილეთის გადმოწერა' : 'Download whole batch'}
+            </button>
+          )}
           {can('pass:revoke') && (
             <button type="button" onClick={deleteAll} className="btn-secondary min-h-9 px-3 text-xs text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40">
               <Trash2 className="h-3.5 w-3.5" />
@@ -347,9 +386,15 @@ export const TicketGenerationPage: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {passes.map((p) => (
-                <tr key={p.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                  <td className="px-4 py-3 font-mono font-semibold">{p.ticket_number}</td>
+              {visiblePasses.map((p) => {
+                const isNew = Boolean(lastBatch && p.batch_id === lastBatch.batchId);
+                return (
+                <tr key={p.id} className={isNew ? 'bg-emerald-50/80 dark:bg-emerald-950/25' : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/40'}>
+                  <td className={`px-4 py-3 ${isNew ? 'border-l-4 border-emerald-500' : ''}`}>
+                    <span className="font-mono font-semibold">{p.ticket_number}</span>
+                    {isNew && <span className="ml-2 rounded-full bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">{lang === 'ka' ? 'ახალი' : 'NEW'}</span>}
+                    {p.batch_name && <span className="mt-0.5 block text-[10px] text-slate-400">{p.batch_name}</span>}
+                  </td>
                   <td className="px-4 py-3">
                     <span className="inline-flex items-center gap-1.5">
                       <span className="w-2 h-2 rounded-sm" style={{ backgroundColor: p.category_color }} />
@@ -406,6 +451,16 @@ export const TicketGenerationPage: React.FC = () => {
                           </button>
                           <button
                             type="button"
+                            title={lang === 'ka' ? 'გაზიარება' : 'Share'}
+                            aria-label={`Share ${p.ticket_number}`}
+                            onClick={() => setSharePass(p)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300 text-[11px] font-semibold"
+                          >
+                            <Share2 className="w-3 h-3" />
+                            <span>{lang === 'ka' ? 'გაზიარება' : 'Share'}</span>
+                          </button>
+                          <button
+                            type="button"
                             title="QR"
                             aria-label={`View QR ${p.ticket_number}`}
                             onClick={() => handlePreviewQr(p)}
@@ -454,11 +509,14 @@ export const TicketGenerationPage: React.FC = () => {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
       </div>
+
+      <ShareTicketModal pass={sharePass} templates={templates} fallbackTemplateId={batchForm.templateId || null} onClose={() => setSharePass(null)} />
 
       {/* Designed Pass Preview Modal */}
       <PassDesignPreviewModal pass={designModalPass} templates={templates} onClose={() => setDesignModalPass(null)} />

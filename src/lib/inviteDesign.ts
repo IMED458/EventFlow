@@ -94,3 +94,27 @@ export async function downloadDesignedPasses(
   save(url, `tickets_${items.length}.zip`);
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
+
+/** Renders one pass on its design and returns a PNG data URL (used for sharing). */
+export async function renderPassPng(
+  item: { pass: Record<string, any>; qrDataUrl: string },
+  templates: InvitationTemplate[],
+  fallbackTemplateId: string | null
+): Promise<string> {
+  const { renderInvitationToCanvas } = await import('./invitationRenderer');
+  const tpl =
+    templates.find((t) => t.id === item.pass.template_id) || templates.find((t) => t.id === fallbackTemplateId) || fallbackInviteTemplate();
+  const canvas = document.createElement('canvas');
+  await renderInvitationToCanvas(canvas, tpl, {
+    id: item.pass.id,
+    ticket_number: item.pass.ticket_number,
+    guest_name: item.pass.guest_name || null,
+    category_name: item.pass.category_name || '',
+    event_name: item.pass.event_name || '',
+    start_at: item.pass.start_at || '',
+    venue_name: item.pass.venue_name || '',
+    allowed_admissions: Number(item.pass.allowed_admissions || 1),
+    qrDataUrl: item.qrDataUrl,
+  });
+  return canvas.toDataURL('image/png');
+}

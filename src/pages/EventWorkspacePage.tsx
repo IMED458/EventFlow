@@ -1,7 +1,7 @@
 import React, { lazy, Suspense, useState } from 'react';
-import { compressImageFile } from '../lib/imageCompress';
+import { cropImageFile } from '../lib/imageCompress';
 import {
-  ArrowLeft, BarChart3, CalendarDays, ChevronDown, LayoutDashboard, Link2, ListChecks, MapPin, Palette, QrCode, Settings2, Ticket,
+  ArrowLeft, BarChart3, CalendarDays, ChevronDown, LayoutDashboard, Link2, ListChecks, MapPin, Palette, QrCode, Settings2, Ticket, Trash2,
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import type { PageId } from '../components/AppShell';
@@ -40,7 +40,7 @@ const PAGE_OF_TAB: Record<WorkspaceTab, PageId> = {
 };
 
 export const EventWorkspacePage: React.FC<{ page: PageId; onNavigate: (p: PageId) => void }> = ({ page, onNavigate }) => {
-  const { events, selectedEvent, selectedEventId, setSelectedEventId, can, lang, t, apiFetch, refreshEvents, refreshEventContext, showToast } = useApp();
+  const { events, selectedEvent, selectedEventId, setSelectedEventId, can, lang, t, apiFetch, refreshEvents, refreshEventContext, showToast, confirmAction } = useApp();
   const [coverBusy, setCoverBusy] = useState(false);
   const L = (ka: string, en: string) => (lang === 'ka' ? ka : en);
   const tab = TAB_OF[page] || 'event-dashboard';
@@ -111,7 +111,7 @@ export const EventWorkspacePage: React.FC<{ page: PageId; onNavigate: (p: PageId
                     if (!file) return;
                     setCoverBusy(true);
                     try {
-                      const coverImageUrl = await compressImageFile(file, { maxSide: 1600, maxBytes: 600_000 });
+                      const coverImageUrl = await cropImageFile(file, 1800, 600);
                       await apiFetch(`/events/${selectedEventId}`, { method: 'PATCH', body: JSON.stringify({ coverImageUrl }) });
                       await Promise.all([refreshEvents(), refreshEventContext()]);
                       showToast(L('ქავერი შენახულია', 'Cover saved'), 'success');
@@ -143,11 +143,40 @@ export const EventWorkspacePage: React.FC<{ page: PageId; onNavigate: (p: PageId
               <span className="font-semibold text-emerald-600">{t.eventStatuses[selectedEvent.status as keyof typeof t.eventStatuses] || selectedEvent.status}</span>
             </div>
           </div>
-          {(can('checkin:scan') || can('checkin:zone_scan')) && (
-            <button type="button" onClick={() => onNavigate('checkin')} className="btn-primary hidden lg:inline-flex">
-              <QrCode className="h-4 w-4" />{L('სკანერი', 'Scanner')}
-            </button>
-          )}
+          <div className="flex shrink-0 items-center gap-2">
+            {(can('checkin:scan') || can('checkin:zone_scan')) && (
+              <button type="button" onClick={() => onNavigate('checkin')} className="btn-primary hidden lg:inline-flex">
+                <QrCode className="h-4 w-4" />{L('სკანერი', 'Scanner')}
+              </button>
+            )}
+            {can('event:delete') && (
+              <button
+                type="button"
+                aria-label={L('ღონისძიების წაშლა', 'Delete event')}
+                title={L('ღონისძიების წაშლა', 'Delete event')}
+                onClick={() =>
+                  confirmAction({
+                    title: L('ღონისძიების წაშლა', 'Delete event'),
+                    message: L(
+                      `„${selectedEvent.name}“ წაიშლება ყველაფერთან ერთად: ბილეთები, სტუმრები, დიზაინები, სკანირებები. ეს შეუქცევადია.`,
+                      `“${selectedEvent.name}” will be deleted with everything in it: tickets, guests, designs, scans. This cannot be undone.`
+                    ),
+                    confirmLabel: L('წაშლა', 'Delete'),
+                    destructive: true,
+                    onConfirm: async () => {
+                      await apiFetch(`/events/${selectedEventId}`, { method: 'DELETE' });
+                      await refreshEvents();
+                      showToast(L('ღონისძიება წაიშალა', 'Event deleted'), 'success');
+                      onNavigate('events');
+                    },
+                  })
+                }
+                className="icon-button text-red-600 hover:border-red-200 hover:bg-red-50 dark:hover:bg-red-950/40"
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
