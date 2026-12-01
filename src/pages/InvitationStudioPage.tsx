@@ -18,6 +18,7 @@ import {
   TemplateElement,
   renderInvitationToCanvas,
 } from '../lib/invitationRenderer';
+import { num } from '../lib/num';
 
 const PLACEHOLDERS = [
   { key: '{{guest_name}}', label: 'სტუმრის სახელი', sample: 'გიორგი ბერიძე' },
@@ -690,7 +691,7 @@ export const InvitationStudioPage: React.FC = () => {
                     <input
                       type="number"
                       value={Math.round(selectedEl.x)}
-                      onChange={(e) => updateSelectedEl({ x: Number(e.target.value) })}
+                      onChange={(e) => updateSelectedEl({ x: num(e.target.value) })}
                       className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono"
                     />
                   </div>
@@ -699,7 +700,7 @@ export const InvitationStudioPage: React.FC = () => {
                     <input
                       type="number"
                       value={Math.round(selectedEl.y)}
-                      onChange={(e) => updateSelectedEl({ y: Number(e.target.value) })}
+                      onChange={(e) => updateSelectedEl({ y: num(e.target.value) })}
                       className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono"
                     />
                   </div>
@@ -710,8 +711,8 @@ export const InvitationStudioPage: React.FC = () => {
                       value={Math.round(selectedEl.width)}
                       onChange={(e) =>
                         updateSelectedEl({
-                          width: Number(e.target.value),
-                          ...(selectedEl.element_type === 'qr' ? { height: Number(e.target.value) } : {}),
+                          width: num(e.target.value),
+                          ...(selectedEl.element_type === 'qr' ? { height: num(e.target.value) } : {}),
                         })
                       }
                       className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono"
@@ -722,7 +723,7 @@ export const InvitationStudioPage: React.FC = () => {
                     <input
                       type="number"
                       value={Math.round(selectedEl.height)}
-                      onChange={(e) => updateSelectedEl({ height: Number(e.target.value) })}
+                      onChange={(e) => updateSelectedEl({ height: num(e.target.value) })}
                       className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono"
                     />
                   </div>
@@ -738,7 +739,7 @@ export const InvitationStudioPage: React.FC = () => {
                           min={10}
                           max={120}
                           value={selectedEl.font_size}
-                          onChange={(e) => updateSelectedEl({ font_size: Number(e.target.value) })}
+                          onChange={(e) => updateSelectedEl({ font_size: num(e.target.value) })}
                           className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 py-1 font-mono"
                         />
                       </div>

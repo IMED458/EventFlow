@@ -18,6 +18,7 @@ import {
   generateSingleInvitationPng,
 } from '../lib/invitationRenderer';
 import { TemplateLiveThumb } from './TemplateLiveThumb';
+import { num } from '../lib/num';
 
 interface GeneratedBundleItem {
   payload: InvitationPassPayload;
@@ -299,11 +300,11 @@ export const TicketDesignGenerator: React.FC<{
               <input
                 type="number"
                 min={1}
-                max={100}
+                max={500}
                 required
                 aria-label="Ticket quantity"
                 value={quantity}
-                onChange={(e) => setQuantity(Math.max(1, Math.min(100, Number(e.target.value) || 1)))}
+                onChange={(e) => setQuantity(num(e.target.value))}
                 className="w-16 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 py-2 text-sm font-mono tabular-nums"
               />
             </div>

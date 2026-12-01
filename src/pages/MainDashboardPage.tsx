@@ -98,12 +98,12 @@ export const MainDashboardPage: React.FC<{ onNavigate: (p: PageId) => void }> = 
       {featured ? (
         <section className="surface-card overflow-hidden">
           <div className="grid lg:grid-cols-12">
-            <div className="relative min-h-64 overflow-hidden bg-slate-900 lg:col-span-5 lg:min-h-[390px]">
+            <div className="relative aspect-[3/1] overflow-hidden bg-slate-900 lg:col-span-12">
               <img
                 src={featured.cover_image_url || 'assets/images/event_summer_festival_1794512419707.jpg'}
                 alt={featured.name}
                 referrerPolicy="no-referrer"
-                className="absolute inset-0 h-full w-full object-cover transition duration-700 hover:scale-[1.03]"
+                className="absolute inset-0 h-full w-full object-cover"
               />
               <div className="absolute inset-0 bg-gradient-to-t from-slate-950/85 via-slate-950/15 to-transparent" />
               <div className="absolute inset-x-0 bottom-0 p-5 text-white sm:p-6">
@@ -118,7 +118,7 @@ export const MainDashboardPage: React.FC<{ onNavigate: (p: PageId) => void }> = 
               </div>
             </div>
 
-            <div className="flex flex-col justify-between gap-6 p-5 sm:p-7 lg:col-span-7 lg:p-8">
+            <div className="flex flex-col justify-between gap-6 p-5 sm:p-7 lg:col-span-12 lg:p-8">
               <div>
                 <p className="text-xs font-bold uppercase tracking-[0.15em] text-indigo-600 dark:text-indigo-400">
                   {lang === 'ka' ? 'არჩეული ღონისძიება' : 'Selected event'}

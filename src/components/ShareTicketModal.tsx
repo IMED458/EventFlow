@@ -4,6 +4,33 @@ import { useApp } from '../contexts/AppContext';
 import { InvitationTemplate } from '../lib/invitationRenderer';
 import { renderPassPng } from '../lib/inviteDesign';
 
+/** Builds the ticket's designed image as a File (for the system share sheet). */
+export async function buildTicketFile(
+  apiFetch: <T>(path: string, init?: RequestInit) => Promise<T>,
+  eventId: string,
+  pass: Record<string, any>,
+  templates: InvitationTemplate[],
+  fallbackTemplateId: string | null
+): Promise<{ file: File; dataUrl: string }> {
+  const res = await apiFetch<{ items: Array<{ pass: Record<string, any>; qrDataUrl: string }> }>(`/events/${eventId}/passes/bulk-qr`, {
+    method: 'POST',
+    body: JSON.stringify({ passIds: [pass.id] }),
+  });
+  if (!res.items[0]) throw new Error('ბილეთი არააქტიურია');
+  const dataUrl = await renderPassPng(res.items[0], templates, fallbackTemplateId);
+  const blob = await (await fetch(dataUrl)).blob();
+  return { dataUrl, file: new File([blob], `${pass.ticket_number}.png`, { type: 'image/png' }) };
+}
+
+export const canShareFiles = () => {
+  try {
+    const probe = new File([new Blob(['x'], { type: 'image/png' })], 'x.png', { type: 'image/png' });
+    return typeof navigator !== 'undefined' && Boolean(navigator.canShare?.({ files: [probe] }));
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Share one ticket as its designed image.
  * Phones: the system share sheet opens with the image attached, so WhatsApp,
@@ -16,7 +43,9 @@ export const ShareTicketModal: React.FC<{
   templates: InvitationTemplate[];
   fallbackTemplateId: string | null;
   onClose: () => void;
-}> = ({ pass, templates, fallbackTemplateId, onClose }) => {
+  /** called after a successful share / download so the ticket can be marked */
+  onDone?: (action: 'download' | 'share', via?: string) => void;
+}> = ({ pass, templates, fallbackTemplateId, onClose, onDone }) => {
   const { selectedEventId, apiFetch, lang, showToast } = useApp();
   const L = (ka: string, en: string) => (lang === 'ka' ? ka : en);
   const [png, setPng] = useState('');
@@ -31,16 +60,10 @@ export const ShareTicketModal: React.FC<{
     setError('');
     (async () => {
       try {
-        const res = await apiFetch<{ items: Array<{ pass: Record<string, any>; qrDataUrl: string }> }>(`/events/${selectedEventId}/passes/bulk-qr`, {
-          method: 'POST',
-          body: JSON.stringify({ passIds: [pass.id] }),
-        });
-        if (!res.items[0]) throw new Error(L('ბილეთი არააქტიურია', 'Ticket is not active'));
-        const dataUrl = await renderPassPng(res.items[0], templates, fallbackTemplateId);
-        const blob = await (await fetch(dataUrl)).blob();
+        const built = await buildTicketFile(apiFetch, selectedEventId, pass, templates, fallbackTemplateId);
         if (!alive) return;
-        setPng(dataUrl);
-        setFile(new File([blob], `${pass.ticket_number}.png`, { type: 'image/png' }));
+        setPng(built.dataUrl);
+        setFile(built.file);
       } catch (err) {
         if (alive) setError(err instanceof Error ? err.message : 'Error');
       }
@@ -63,12 +86,14 @@ export const ShareTicketModal: React.FC<{
     a.href = png;
     a.download = `${pass.ticket_number}.png`;
     a.click();
+    onDone?.('download');
   };
 
-  const nativeShare = async () => {
+  const nativeShare = async (via?: string) => {
     if (!file) return;
     try {
       await navigator.share({ files: [file], title, text });
+      onDone?.('share', via);
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') showToast(L('გაზიარება ვერ მოხერხდა', 'Sharing failed'), 'error');
     }
@@ -76,8 +101,10 @@ export const ShareTicketModal: React.FC<{
 
   /** App button: on phones → share sheet with the image; on computers → download + open the app. */
   const shareTo = async (app: 'whatsapp' | 'instagram' | 'messenger' | 'telegram' | 'viber' | 'email') => {
-    if (canShareFile) return nativeShare();
+    const names: Record<string, string> = { whatsapp: 'WhatsApp', instagram: 'Instagram', messenger: 'Messenger', telegram: 'Telegram', viber: 'Viber', email: 'Email' };
+    if (canShareFile) return nativeShare(names[app]);
     download();
+    onDone?.('share', names[app]);
     const enc = encodeURIComponent;
     const urls: Record<string, string> = {
       whatsapp: `https://wa.me/?text=${enc(text)}`,
@@ -115,6 +142,7 @@ export const ShareTicketModal: React.FC<{
           {png ? <img src={png} alt={pass.ticket_number} className="max-h-72 w-auto" /> : error ? <p className="p-6 text-sm text-red-600">{error}</p> : <LoaderCircle className="h-6 w-6 animate-spin text-slate-400" />}
         </div>
 
+        {!canShareFile && (
         <div className="mt-4 grid grid-cols-3 gap-3">
           {apps.map((a) => (
             <button key={a.id} type="button" disabled={!png} onClick={() => shareTo(a.id)} className="flex flex-col items-center gap-1.5 disabled:opacity-40">
@@ -123,12 +151,13 @@ export const ShareTicketModal: React.FC<{
             </button>
           ))}
         </div>
+        )}
 
         <div className="mt-4 grid grid-cols-2 gap-2">
           {canShareFile && (
-            <button type="button" onClick={nativeShare} className="btn-primary col-span-2">
-              <Share2 className="h-4 w-4" />
-              {L('გაზიარება…', 'Share…')}
+            <button type="button" disabled={!file} onClick={() => nativeShare()} className="btn-primary col-span-2 min-h-14 text-base">
+              <Share2 className="h-5 w-5" />
+              {L('გაზიარება (WhatsApp, Instagram, Messenger…)', 'Share (WhatsApp, Instagram, Messenger…)')}
             </button>
           )}
           <button type="button" disabled={!png} onClick={download} className="btn-secondary col-span-2">
@@ -138,7 +167,7 @@ export const ShareTicketModal: React.FC<{
         </div>
         <p className="mt-3 text-[11px] leading-snug text-slate-500">
           {canShareFile
-            ? L('აპის ღილაკზე დაჭერით გაიხსნება გაზიარების ფანჯარა სურათით — იქ აირჩიეთ აპი და ადრესატი.', 'Tapping an app opens the share sheet with the image — pick the app and the person there.')
+            ? L('გაიხსნება ტელეფონის გაზიარების ფანჯარა სურათით — იქვე აირჩიეთ აპი და კონტაქტი.', 'The phone share sheet opens with the image — pick the app and the contact there.')
             : L('კომპიუტერზე სურათი გადმოიწერება და აპი გაიხსნება — სურათი იქ მიამაგრეთ.', 'On a computer the image downloads and the app opens — attach the image there.')}
         </p>
       </div>

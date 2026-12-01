@@ -5,7 +5,8 @@ import { InvitationTemplate } from '../lib/invitationRenderer';
 import { TicketDesignGenerator } from '../components/TicketDesignGenerator';
 import { PassDesignPreviewModal } from '../components/PassDesignPreviewModal';
 import { downloadDesignedPasses } from '../lib/inviteDesign';
-import { ShareTicketModal } from '../components/ShareTicketModal';
+import { ShareTicketModal, buildTicketFile, canShareFiles } from '../components/ShareTicketModal';
+import { num } from '../lib/num';
 
 export const TicketGenerationPage: React.FC = () => {
   const { selectedEventId, apiFetch, can, t, lang, showToast, confirmAction, refreshEventContext } = useApp();
@@ -88,6 +89,47 @@ export const TicketGenerationPage: React.FC = () => {
     }
   };
 
+  /** Records "downloaded"/"shared" on the tickets and updates the list right away. */
+  const markPasses = async (ids: string[], action: 'download' | 'share', via?: string) => {
+    const now = new Date().toISOString();
+    const set = new Set(ids);
+    setPasses((prev) =>
+      prev.map((p) =>
+        !set.has(p.id)
+          ? p
+          : action === 'share'
+            ? { ...p, shared_at: now, shared_via: via || p.shared_via, share_count: Number(p.share_count || 0) + 1 }
+            : { ...p, downloaded_at: now, download_count: Number(p.download_count || 0) + 1 }
+      )
+    );
+    try {
+      await apiFetch(`/events/${selectedEventId}/passes/mark`, { method: 'POST', body: JSON.stringify({ passIds: ids, action, via }) });
+    } catch {
+      // the badge is informative only; never block the download itself
+    }
+  };
+
+  /**
+   * Share button: on iPhone / Android open the phone's own share sheet straight
+   * away with the ticket image attached (real WhatsApp, Instagram, contacts…).
+   * If the phone refuses (or on a computer) fall back to the share window.
+   */
+  const [sharingId, setSharingId] = useState('');
+  const shareTicket = async (p: Record<string, any>) => {
+    if (!canShareFiles()) return setSharePass(p);
+    setSharingId(p.id);
+    try {
+      const { file } = await buildTicketFile(apiFetch, selectedEventId, p, templates, batchForm.templateId || null);
+      await navigator.share({ files: [file], title: p.event_name || 'EventFlow', text: lang === 'ka' ? `თქვენი ბილეთი: ${p.ticket_number}` : `Your ticket: ${p.ticket_number}` });
+      await markPasses([p.id], 'share');
+    } catch (err) {
+      const name = (err as Error)?.name;
+      if (name !== 'AbortError') setSharePass(p); // e.g. the browser wanted a fresh tap → one more tap in the window
+    } finally {
+      setSharingId('');
+    }
+  };
+
   /** Renders passes on their design and saves them: 1 → PNG, many → ZIP of PNGs. */
   const downloadPasses = async (ids: string[]) => {
     if (!selectedEventId || ids.length === 0 || downloading) return;
@@ -105,6 +147,7 @@ export const TicketGenerationPage: React.FC = () => {
       await downloadDesignedPasses(items, templates, batchForm.templateId || null, (done, total) =>
         setDownloading({ done: total + done, total: total * 2 })
       );
+      await markPasses(items.map((it) => String(it.pass.id)), 'download');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Download failed', 'error');
     } finally {
@@ -274,7 +317,7 @@ export const TicketGenerationPage: React.FC = () => {
                 max={5000}
                 required
                 value={batchForm.quantity}
-                onChange={(e) => setBatchForm({ ...batchForm, quantity: Number(e.target.value) })}
+                onChange={(e) => setBatchForm({ ...batchForm, quantity: num(e.target.value) })}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
               />
             </div>
@@ -287,7 +330,7 @@ export const TicketGenerationPage: React.FC = () => {
                 max={50}
                 required
                 value={batchForm.allowedAdmissionsPerPass}
-                onChange={(e) => setBatchForm({ ...batchForm, allowedAdmissionsPerPass: Number(e.target.value) })}
+                onChange={(e) => setBatchForm({ ...batchForm, allowedAdmissionsPerPass: num(e.target.value) })}
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
               />
             </div>
@@ -373,6 +416,13 @@ export const TicketGenerationPage: React.FC = () => {
           </div>
           )}
         </div>
+        {visiblePasses.length > 0 && (
+          <div className="flex flex-wrap gap-x-4 gap-y-1 border-b border-slate-100 px-5 py-2 text-[11px] font-semibold text-slate-500 dark:border-slate-800">
+            <span className="text-violet-700 dark:text-violet-300">⬇ {visiblePasses.filter((p) => p.downloaded_at).length}/{visiblePasses.length} {lang === 'ka' ? 'გადმოწერილი' : 'downloaded'}</span>
+            <span className="text-sky-700 dark:text-sky-300">↗ {visiblePasses.filter((p) => p.shared_at).length}/{visiblePasses.length} {lang === 'ka' ? 'გაზიარებული' : 'shared'}</span>
+            <span>{visiblePasses.filter((p) => !p.downloaded_at && !p.shared_at).length} {lang === 'ka' ? 'ჯერ არ გაგზავნილა' : 'not sent yet'}</span>
+          </div>
+        )}
         <div className="overflow-x-auto">
           <table className="w-full text-xs text-left">
             <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 border-b border-slate-200 dark:border-slate-800">
@@ -409,6 +459,18 @@ export const TicketGenerationPage: React.FC = () => {
                     )}
                   </td>
                   <td className="px-4 py-3">
+                    <div className="mb-1 flex flex-wrap gap-1">
+                      {p.downloaded_at && (
+                        <span title={new Date(p.downloaded_at).toLocaleString()} className="inline-flex items-center gap-1 rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-bold text-violet-700 dark:bg-violet-950/50 dark:text-violet-300">
+                          <Download className="h-3 w-3" />{lang === 'ka' ? 'გადმოწერილი' : 'Downloaded'}{Number(p.download_count) > 1 ? ` ×${p.download_count}` : ''}
+                        </span>
+                      )}
+                      {p.shared_at && (
+                        <span title={new Date(p.shared_at).toLocaleString()} className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-2 py-0.5 text-[10px] font-bold text-sky-700 dark:bg-sky-950/50 dark:text-sky-300">
+                          <Share2 className="h-3 w-3" />{lang === 'ka' ? 'გაზიარებული' : 'Shared'}{p.shared_via ? ` · ${p.shared_via}` : ''}
+                        </span>
+                      )}
+                    </div>
                     {p.status === 'active' ? (
                       <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
                         <CheckCircle2 className="w-3.5 h-3.5" />
@@ -453,11 +515,12 @@ export const TicketGenerationPage: React.FC = () => {
                             type="button"
                             title={lang === 'ka' ? 'გაზიარება' : 'Share'}
                             aria-label={`Share ${p.ticket_number}`}
-                            onClick={() => setSharePass(p)}
+                            disabled={sharingId === p.id}
+                            onClick={() => shareTicket(p)}
                             className="inline-flex items-center gap-1 px-2 py-1 rounded border border-sky-200 dark:border-sky-900 bg-sky-50/70 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300 text-[11px] font-semibold"
                           >
                             <Share2 className="w-3 h-3" />
-                            <span>{lang === 'ka' ? 'გაზიარება' : 'Share'}</span>
+                            <span>{sharingId === p.id ? '…' : lang === 'ka' ? 'გაზიარება' : 'Share'}</span>
                           </button>
                           <button
                             type="button"
@@ -516,7 +579,13 @@ export const TicketGenerationPage: React.FC = () => {
         </div>
       </div>
 
-      <ShareTicketModal pass={sharePass} templates={templates} fallbackTemplateId={batchForm.templateId || null} onClose={() => setSharePass(null)} />
+      <ShareTicketModal
+        pass={sharePass}
+        templates={templates}
+        fallbackTemplateId={batchForm.templateId || null}
+        onClose={() => setSharePass(null)}
+        onDone={(action, via) => sharePass && markPasses([sharePass.id], action, via)}
+      />
 
       {/* Designed Pass Preview Modal */}
       <PassDesignPreviewModal pass={designModalPass} templates={templates} onClose={() => setDesignModalPass(null)} />

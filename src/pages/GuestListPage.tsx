@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { splitFullName } from '../lib/phone';
+import { num } from '../lib/num';
 
 export const GuestListPage: React.FC = () => {
   const { selectedEventId, apiFetch, can, t, lang, showToast, confirmAction } = useApp();
@@ -708,7 +709,7 @@ export const GuestListPage: React.FC = () => {
                   min={1}
                   max={50}
                   value={guestForm.allowedAttendees}
-                  onChange={(e) => setGuestForm({ ...guestForm, allowedAttendees: Number(e.target.value) })}
+                  onChange={(e) => setGuestForm({ ...guestForm, allowedAttendees: num(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
                 />
               </div>

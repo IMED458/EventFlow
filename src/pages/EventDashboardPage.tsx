@@ -22,6 +22,7 @@ import { InvitationTemplate } from '../lib/invitationRenderer';
 import { TicketDesignGenerator } from '../components/TicketDesignGenerator';
 import { TemplateLiveThumb } from '../components/TemplateLiveThumb';
 import { PassDesignPreviewModal } from '../components/PassDesignPreviewModal';
+import { num } from '../lib/num';
 
 type EventTab = 'overview' | 'tickets' | 'guests' | 'designs';
 
@@ -1115,7 +1116,7 @@ export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void; emb
                   min={1}
                   max={50}
                   value={guestForm.allowedAttendees}
-                  onChange={(e) => setGuestForm({ ...guestForm, allowedAttendees: Number(e.target.value) })}
+                  onChange={(e) => setGuestForm({ ...guestForm, allowedAttendees: num(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
                 />
               </div>

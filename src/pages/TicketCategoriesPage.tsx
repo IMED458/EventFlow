@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Edit2, Plus, X } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
+import { num } from '../lib/num';
 
 export const TicketCategoriesPage: React.FC = () => {
   const { selectedEventId, gates, zones, apiFetch, can, t, lang, showToast } = useApp();
@@ -218,7 +219,7 @@ export const TicketCategoriesPage: React.FC = () => {
                   min={1}
                   required
                   value={form.totalQuantity}
-                  onChange={(e) => setForm({ ...form, totalQuantity: Number(e.target.value) })}
+                  onChange={(e) => setForm({ ...form, totalQuantity: num(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
                 />
               </div>
@@ -229,7 +230,7 @@ export const TicketCategoriesPage: React.FC = () => {
                   min={0}
                   step="0.01"
                   value={form.priceGel}
-                  onChange={(e) => setForm({ ...form, priceGel: Number(e.target.value) })}
+                  onChange={(e) => setForm({ ...form, priceGel: num(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
                 />
               </div>
@@ -240,7 +241,7 @@ export const TicketCategoriesPage: React.FC = () => {
                   min={1}
                   max={50}
                   value={form.maxAdmissionsPerPass}
-                  onChange={(e) => setForm({ ...form, maxAdmissionsPerPass: Number(e.target.value) })}
+                  onChange={(e) => setForm({ ...form, maxAdmissionsPerPass: num(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
                 />
               </div>

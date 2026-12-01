@@ -3,6 +3,7 @@ import { Calendar, Edit2, LoaderCircle, MapPin, Plus, Search, Sparkles, Trash2, 
 import { useApp, EventSummary } from '../contexts/AppContext';
 import { cropImageFile } from '../lib/imageCompress';
 import { PageId } from '../components/AppShell';
+import { num } from '../lib/num';
 
 export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNavigate }) => {
   const { events, refreshEvents, setSelectedEventId, apiFetch, can, t, lang, showToast, confirmAction } = useApp();
@@ -253,15 +254,15 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
             key={ev.id}
             className="surface-card group overflow-hidden flex flex-col transition duration-200 hover:-translate-y-0.5 hover:shadow-xl hover:shadow-slate-900/5"
           >
-            <div className="h-40 bg-slate-900 relative">
+            <div className="relative aspect-[3/1] bg-slate-900">
               <img
                 src={ev.cover_image_url || 'assets/images/event_summer_festival_1794512419707.jpg'}
                 alt={ev.name}
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
               />
-              <div className="absolute inset-0 bg-gradient-to-t from-slate-950/75 via-transparent to-transparent" />
-              <span className="absolute left-4 bottom-4 rounded-full border border-white/20 bg-slate-950/55 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur">
+              <div className="absolute inset-0 bg-gradient-to-t from-slate-950/40 via-transparent to-transparent" />
+              <span className="absolute left-3 bottom-3 rounded-full border border-white/20 bg-slate-950/55 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur">
                 {t.eventStatuses[ev.status as keyof typeof t.eventStatuses] || ev.status}
               </span>
             </div>
@@ -498,7 +499,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                   min={1}
                   required
                   value={form.totalCapacity}
-                  onChange={(e) => setForm({ ...form, totalCapacity: Number(e.target.value) })}
+                  onChange={(e) => setForm({ ...form, totalCapacity: num(e.target.value) })}
                   className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm tabular-nums"
                 />
               </div>
@@ -560,7 +561,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                         type="number"
                         min={1}
                         value={form.generalQuantity}
-                        onChange={(e) => setForm({ ...form, generalQuantity: Number(e.target.value) })}
+                        onChange={(e) => setForm({ ...form, generalQuantity: num(e.target.value) })}
                         className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono"
                       />
                     </div>
@@ -572,7 +573,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                         type="number"
                         min={0}
                         value={form.generalPriceGel}
-                        onChange={(e) => setForm({ ...form, generalPriceGel: Number(e.target.value) })}
+                        onChange={(e) => setForm({ ...form, generalPriceGel: num(e.target.value) })}
                         className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono"
                       />
                     </div>
@@ -586,7 +587,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                             type="number"
                             min={1}
                             value={form.vipQuantity}
-                            onChange={(e) => setForm({ ...form, vipQuantity: Number(e.target.value) })}
+                            onChange={(e) => setForm({ ...form, vipQuantity: num(e.target.value) })}
                             className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono"
                           />
                         </div>
@@ -598,7 +599,7 @@ export const EventsPage: React.FC<{ onNavigate: (p: PageId) => void }> = ({ onNa
                             type="number"
                             min={0}
                             value={form.vipPriceGel}
-                            onChange={(e) => setForm({ ...form, vipPriceGel: Number(e.target.value) })}
+                            onChange={(e) => setForm({ ...form, vipPriceGel: num(e.target.value) })}
                             className="w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-mono"
                           />
                         </div>

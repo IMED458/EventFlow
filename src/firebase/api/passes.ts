@@ -1,5 +1,5 @@
 import QRCode from 'qrcode';
-import { WriteBatch, limit, where } from 'firebase/firestore';
+import { WriteBatch, increment, limit, where } from 'firebase/firestore';
 import { requirePerm } from '../session';
 import { invalidateStats } from '../stats';
 import { C, Row, auditOp, byEvent, commitInChunks, getMany, getRow, listRows, ref } from '../store';
@@ -348,4 +348,21 @@ export async function deleteAllPasses(eventId: string, body: Row) {
   await commitInChunks(ops);
   invalidateStats(eventId);
   return { deleted: passes.length, admissions };
+}
+
+
+/** Remembers that tickets were downloaded or shared (shown as badges in the ticket list). */
+export async function markPasses(eventId: string, body: Row) {
+  const u = await requirePerm('pass:issue');
+  await assertEventAccess(u, eventId);
+  const ids: string[] = Array.isArray(body.passIds) ? body.passIds.slice(0, 5000) : [];
+  const action = body.action === 'share' ? 'share' : 'download';
+  const via = String(body.via || '').slice(0, 30) || null;
+  const now = nowIso();
+  const data: Row =
+    action === 'share'
+      ? { shared_at: now, shared_via: via, shared_by: u.id, share_count: increment(1) }
+      : { downloaded_at: now, downloaded_by: u.id, download_count: increment(1) };
+  await commitInChunks(ids.map((id) => (b: WriteBatch) => b.update(ref(C.passes, id), data)));
+  return { ok: true, count: ids.length, at: now };
 }

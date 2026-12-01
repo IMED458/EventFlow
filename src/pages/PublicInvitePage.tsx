@@ -366,24 +366,26 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
 
   return (
     <div className="min-h-screen bg-stone-50 text-stone-900">
-      {/* Event header */}
+      {/* Event header: the 1800×600 cover is shown whole (3:1, nothing cut off, no dark overlay);
+          the title sits under it so it never covers the artwork. */}
       <header className="relative">
-        <div className="relative h-56 overflow-hidden bg-stone-900 sm:h-72">
-          {event.coverImageUrl && <img src={event.coverImageUrl} alt="" className="h-full w-full object-cover opacity-70" />}
-          <div className="absolute inset-0 bg-gradient-to-t from-stone-950 via-stone-950/40 to-transparent" />
+        <div className="relative mx-auto w-full max-w-5xl sm:px-5 sm:pt-5">
+          <div className="relative aspect-[3/1] w-full overflow-hidden bg-stone-200 sm:rounded-3xl sm:shadow-sm">
+            {event.coverImageUrl && <img src={event.coverImageUrl} alt={event.name} className="h-full w-full object-cover" />}
+          </div>
           <button
             type="button"
             onClick={() => setLang(lang === 'ka' ? 'en' : 'ka')}
-            className="absolute right-4 top-4 rounded-full bg-white/15 px-3 py-1.5 text-xs font-bold text-white backdrop-blur hover:bg-white/25"
+            className="absolute right-3 top-3 rounded-full bg-black/45 px-3 py-1.5 text-xs font-bold text-white backdrop-blur hover:bg-black/60 sm:right-8 sm:top-8"
           >
             {lang === 'ka' ? 'EN' : 'ქარ'}
           </button>
-          <div className="absolute inset-x-0 bottom-0 mx-auto max-w-xl px-5 pb-6 text-white">
-            <p className="text-[11px] font-bold uppercase tracking-[0.22em] text-white/60">{L('პირადი მოსაწვევი', 'Private event')}</p>
-            <h1 className="mt-2 text-3xl font-bold leading-tight tracking-tight sm:text-4xl">{event.name}</h1>
-          </div>
         </div>
-        <div className="mx-auto flex max-w-xl flex-col gap-2 px-5 pt-5 text-sm text-stone-600 sm:flex-row sm:gap-6">
+        <div className="mx-auto max-w-xl px-5 pt-5">
+          <p className="text-[11px] font-bold uppercase tracking-[0.22em] text-stone-400">{L('პირადი მოსაწვევი', 'Private event')}</p>
+          <h1 className="mt-1.5 text-2xl font-bold leading-tight tracking-tight text-stone-900 sm:text-3xl">{event.name}</h1>
+        </div>
+        <div className="mx-auto flex max-w-xl flex-col gap-2 px-5 pt-3 text-sm text-stone-600 sm:flex-row sm:gap-6">
           <span className="inline-flex items-center gap-2"><CalendarDays className="h-4 w-4 text-stone-400" />{formatDate(event.startAt, lang)}</span>
           {(event.venueName || event.location) && (
             <span className="inline-flex items-center gap-2"><MapPin className="h-4 w-4 text-stone-400" />{[event.venueName, event.location].filter(Boolean).join(', ')}</span>

@@ -328,3 +328,17 @@ test('batches are labelled and can be downloaded on their own', async () => {
   assert.ok(list.passes.filter((p: any) => p.batch_id === b.batchId).length === 3);
   await logout();
 });
+
+test('download / share marks are stored on tickets', async () => {
+  await loginAs(ADMIN);
+  const b = await call('POST', `/events/${eventId}/passes/batch`, { categoryId: '__invites__', quantity: 2 });
+  await call('POST', `/events/${eventId}/passes/mark`, { passIds: [b.passes[0].id], action: 'download' });
+  await call('POST', `/events/${eventId}/passes/mark`, { passIds: [b.passes[1].id], action: 'share', via: 'WhatsApp' });
+  const list = (await call('GET', `/events/${eventId}/passes`)).passes;
+  const p0 = list.find((p: any) => p.id === b.passes[0].id);
+  const p1 = list.find((p: any) => p.id === b.passes[1].id);
+  assert.ok(p0.downloaded_at);
+  assert.equal(p0.download_count, 1);
+  assert.equal(p1.shared_via, 'WhatsApp');
+  await logout();
+});

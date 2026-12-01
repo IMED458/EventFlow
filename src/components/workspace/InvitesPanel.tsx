@@ -8,6 +8,7 @@ import { useApp } from '../../contexts/AppContext';
 import { InvitationTemplate, downloadBulkInvitationsPdf } from '../../lib/invitationRenderer';
 import { fallbackInviteTemplate } from '../../lib/inviteDesign';
 import { formatPhone, splitFullName } from '../../lib/phone';
+import { num } from '../../lib/num';
 
 interface InviteOverview {
   settings: {
@@ -391,10 +392,10 @@ export const InvitesPanel: React.FC = () => {
               </select>
             </Field>
             <Field label={L('მოსაწვევების საერთო ლიმიტი', 'Total invitation limit')}>
-              <input type="number" min={0} value={form.totalLimit} onChange={(e) => setForm({ ...form, totalLimit: Number(e.target.value) })} className="field tabular-nums" />
+              <input type="number" min={0} value={form.totalLimit} onChange={(e) => setForm({ ...form, totalLimit: num(e.target.value) })} className="field tabular-nums" />
             </Field>
             <Field label={L('მაქს. ერთ ნომერზე', 'Max per phone number')}>
-              <input type="number" min={1} max={100} value={form.maxPerPhone} onChange={(e) => setForm({ ...form, maxPerPhone: Number(e.target.value) })} className="field tabular-nums" />
+              <input type="number" min={1} max={100} value={form.maxPerPhone} onChange={(e) => setForm({ ...form, maxPerPhone: num(e.target.value) })} className="field tabular-nums" />
             </Field>
             <Field label={L('რეგისტრაციის დაწყება', 'Registration start')}>
               <input type="datetime-local" value={form.start} onChange={(e) => setForm({ ...form, start: e.target.value })} className="field" />
@@ -522,7 +523,7 @@ export const InvitesPanel: React.FC = () => {
               <input required type="tel" value={newGuest.phone} onChange={(e) => setNewGuest({ ...newGuest, phone: e.target.value })} className="field" />
             </Field>
             <Field label={L('მოსაწვევების რაოდენობა', 'Invitations')}>
-              <input type="number" min={1} max={500} value={newGuest.quantity} onChange={(e) => setNewGuest({ ...newGuest, quantity: Number(e.target.value) })} className="field" />
+              <input type="number" min={1} max={500} value={newGuest.quantity} onChange={(e) => setNewGuest({ ...newGuest, quantity: num(e.target.value) })} className="field" />
             </Field>
             <div className="flex justify-end gap-2 pt-2">
               <button type="button" onClick={() => setAddOpen(false)} className="btn-secondary">{L('გაუქმება', 'Cancel')}</button>
@@ -546,7 +547,7 @@ export const InvitesPanel: React.FC = () => {
             <div className="flex flex-wrap gap-2">
               {canIssue && (
                 <div className="flex items-center gap-1.5 rounded-xl border border-slate-200 p-1 dark:border-slate-700">
-                  <input type="number" min={0} value={qtyInput} onChange={(e) => setQtyInput(Number(e.target.value))} className="w-16 bg-transparent px-2 text-sm tabular-nums outline-none" aria-label="Quantity" />
+                  <input type="number" min={0} value={qtyInput} onChange={(e) => setQtyInput(num(e.target.value))} className="w-16 bg-transparent px-2 text-sm tabular-nums outline-none" aria-label="Quantity" />
                   <button type="button" disabled={Boolean(busy)} onClick={() => run('qty', () => apiFetch(`/events/${selectedEventId}/invites/registrations/${detail.registration.id}/quantity`, { method: 'POST', body: JSON.stringify({ total: qtyInput }) }), L('რაოდენობა განახლდა', 'Quantity updated'))} className="btn-primary min-h-8 px-3 text-xs">
                     {L('რაოდენობის დაყენება', 'Set total')}
                   </button>

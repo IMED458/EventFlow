@@ -77,6 +77,7 @@ on('POST', '/events/:id/passes/batch', (m, b) => passes.issueBatch(m[1], b));
 on('POST', '/events/:id/passes/issue-bundle', (m, b) => passes.issueBundle(m[1], b));
 on('POST', '/events/:id/passes/bulk-qr', (m, b) => passes.bulkQr(m[1], b));
 on('POST', '/events/:id/passes/delete-all', (m, b) => passes.deleteAllPasses(m[1], b));
+on('POST', '/events/:id/passes/mark', (m, b) => passes.markPasses(m[1], b));
 on('POST', '/events/:id/passes/:pid/revoke', (m, b) => passes.revokePass(m[1], m[2], b));
 on('POST', '/events/:id/passes/:pid/reissue', (m) => passes.reissuePass(m[1], m[2]));
 on('POST', '/events/:id/passes/:pid/assign-guest', (m, b) => passes.assignGuest(m[1], m[2], b));
