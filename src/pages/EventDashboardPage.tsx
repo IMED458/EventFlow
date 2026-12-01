@@ -57,7 +57,7 @@ export const EventDashboardPage: React.FC<{ onNavigate: (p: PageId) => void; emb
         .then((r) => alive && setFullStats(r.stats))
         .catch(() => alive && setFullStats((prev) => prev || contextStats));
     load();
-    const timer = setInterval(() => document.visibilityState === 'visible' && load(), 60_000);
+    const timer = setInterval(() => document.visibilityState === 'visible' && load(), 120_000);
     return () => {
       alive = false;
       clearInterval(timer);

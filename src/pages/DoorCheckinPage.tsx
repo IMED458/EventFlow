@@ -193,7 +193,7 @@ export const DoorCheckinPage: React.FC = () => {
     if (!selectedEventId) return;
     try {
       const res = await apiFetch<{ admissions: Array<Record<string, any>> }>(
-        `/events/${selectedEventId}/checkin/logs`
+        `/events/${selectedEventId}/checkin/logs?recent=8`
       );
       setRecentAdmissions(res.admissions.slice(0, 8));
     } catch {
@@ -205,14 +205,14 @@ export const DoorCheckinPage: React.FC = () => {
     loadRecentLogs();
   }, [loadRecentLogs]);
 
-  // Recent-entries list: refresh at most every 6 s while scanning fast.
+  // Recent-entries list: refresh at most every 15 s while scanning fast.
   const logsTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadRecentLogsSoon = useCallback(() => {
     if (logsTimer.current) return;
     logsTimer.current = setTimeout(() => {
       logsTimer.current = null;
       loadRecentLogs();
-    }, 6_000);
+    }, 15_000);
   }, [loadRecentLogs]);
   useEffect(() => () => {
     if (logsTimer.current) clearTimeout(logsTimer.current);

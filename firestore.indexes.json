@@ -593,6 +593,20 @@
           "order": "ASCENDING"
         }
       ]
+    },
+    {
+      "collectionGroup": "passes",
+      "queryScope": "COLLECTION",
+      "fields": [
+        {
+          "fieldPath": "batch_id",
+          "order": "ASCENDING"
+        },
+        {
+          "fieldPath": "batch_index",
+          "order": "ASCENDING"
+        }
+      ]
     }
   ],
   "fieldOverrides": []

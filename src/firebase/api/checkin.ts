@@ -329,10 +329,15 @@ export async function reverse(eventId: string, body: Row) {
   return result;
 }
 
-export async function logs(eventId: string) {
+export async function logs(eventId: string, params?: URLSearchParams) {
   const u = await requirePerm('checkin:view_logs');
   await assertEventAccess(u, eventId);
   const own: QueryConstraint[] = u.orgRoleCode === 'door_staff' ? [where('operator_user_id', '==', u.id)] : [];
+  // the scanner only shows the last few entries: read just those
+  if (params?.get('recent')) {
+    const n = Math.min(50, Math.max(1, Number(params.get('recent'))));
+    return { admissions: await listNewest(C.admissions, [where('event_id', '==', eventId), ...own], 'created_at', n), scanAttempts: [], zoneLogs: [] };
+  }
   const [admissions, scanAttempts, zoneLogs] = await Promise.all([
     listNewest(C.admissions, [where('event_id', '==', eventId), ...own], 'created_at', 300),
     listNewest(C.scanAttempts, [where('event_id', '==', eventId), ...own], 'created_at', 200),

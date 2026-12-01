@@ -1,5 +1,5 @@
 import QRCode from 'qrcode';
-import { WriteBatch, increment, limit, where } from 'firebase/firestore';
+import { WriteBatch, increment, limit, orderBy, where } from 'firebase/firestore';
 import { requirePerm } from '../session';
 import { invalidateStats } from '../stats';
 import { C, Row, auditOp, byEvent, commitInChunks, countWhere, getMany, getRow, listNewest, listRows, ref } from '../store';
@@ -10,19 +10,33 @@ import { ensureInvitesCategory, issuePasses, newPassDoc } from './guests';
 export const qrDataUrl = (token: string, width = 512) =>
   QRCode.toDataURL(token, { errorCorrectionLevel: 'H', margin: 2, width, color: { dark: '#000000', light: '#FFFFFF' } });
 
+// "download all" first asks for the ids, then for the QR images of the same
+// tickets: keep the rows read the first time so they are not read twice.
+const recentRows = new Map<string, { row: Row; at: number }>();
+function remember(rows: Row[]) {
+  const now = Date.now();
+  if (recentRows.size > 20_000) recentRows.clear();
+  rows.forEach((row) => recentRows.set(row.id, { row, at: now }));
+}
+
 /** Shape the old SQL joins returned (`p.*` + names) so rendering code keeps working. */
 async function decoratePasses(rows: Row[]) {
-  const [cats, guests, templates, events] = await Promise.all([
+  const [cats, guests, templates, events, batches] = await Promise.all([
     getMany(C.categories, rows.map((p) => p.category_id)),
     getMany(C.guests, rows.map((p) => p.guest_id)),
     getMany(C.templates, rows.map((p) => p.template_id)),
     getMany(C.events, rows.map((p) => p.event_id)),
+    getMany(C.batches, rows.map((p) => p.batch_id)),
   ]);
   return rows.map((p) => {
     const ev = events.get(p.event_id);
     const { qr_token: _t, qr_hash: _h, ...rest } = p;
+    // a whole-batch download is recorded once on the batch, not on every ticket
+    const batch = batches.get(p.batch_id);
+    const batchDl = batch?.downloaded_at && (!p.downloaded_at || String(batch.downloaded_at) > String(p.downloaded_at));
     return {
       ...rest,
+      ...(batchDl ? { downloaded_at: batch!.downloaded_at, download_count: Number(p.download_count || 0) + Number(batch!.download_count || 1) } : {}),
       allow_reentry: p.allow_reentry ? 1 : 0,
       category_name: cats.get(p.category_id)?.name || '',
       category_color: cats.get(p.category_id)?.color || '#4F46E5',
@@ -46,16 +60,31 @@ export async function listPasses(eventId: string, params?: URLSearchParams) {
     if (params.get('categoryId')) cons.push(where('category_id', '==', String(params.get('categoryId'))));
     if (params.get('batchId')) cons.push(where('batch_id', '==', String(params.get('batchId'))));
     const rows = await byEvent(C.passes, eventId, ...cons);
+    remember(rows);
     return { ids: rows.sort((a, b) => String(a.ticket_number).localeCompare(String(b.ticket_number))).map((r) => r.id) };
   }
-  // one batch: all of its tickets, in their 1..N order
+  // one batch: its tickets in their 1..N order, one page at a time (?after=<last number>)
   if (params?.get('batchId')) {
-    const rows = (await byEvent(C.passes, eventId, where('batch_id', '==', String(params.get('batchId')))))
-      .sort((a, b) => Number(a.batch_index || 0) - Number(b.batch_index || 0) || String(a.ticket_number).localeCompare(String(b.ticket_number)));
-    return { passes: await decoratePasses(rows), total: rows.length };
+    const batchId = String(params.get('batchId'));
+    const max = Math.min(1000, Math.max(20, Number(params.get('limit') || 300)));
+    const after = Number(params.get('after') || 0);
+    let rows: Row[];
+    try {
+      rows = await listRows(C.passes, where('batch_id', '==', batchId), where('batch_index', '>', after), orderBy('batch_index'), limit(max));
+    } catch (err) {
+      if ((err as { code?: string })?.code !== 'failed-precondition') throw err;
+      // index still building: read the batch once and page it in the browser
+      rows = (await listRows(C.passes, where('batch_id', '==', batchId)))
+        .filter((r) => Number(r.batch_index || 0) > after)
+        .sort((a, b) => Number(a.batch_index || 0) - Number(b.batch_index || 0))
+        .slice(0, max);
+    }
+    rows = rows.filter((r) => r.event_id === eventId);
+    const total = after ? null : await countWhere(C.passes, where('batch_id', '==', batchId));
+    return { passes: await decoratePasses(rows), total, hasMore: rows.length === max };
   }
   // everything: newest first, a page at a time (an event can have many thousands)
-  const max = Math.min(5000, Math.max(50, Number(params?.get('limit') || 500)));
+  const max = Math.min(5000, Math.max(50, Number(params?.get('limit') || 100)));
   const [rows, total] = await Promise.all([listNewest(C.passes, [where('event_id', '==', eventId)], 'issued_at', max), countWhere(C.passes, where('event_id', '==', eventId))]);
   return { passes: await decoratePasses(rows), total };
 }
@@ -229,7 +258,14 @@ export async function bulkQr(eventId: string, body: Row) {
   await assertEventAccess(u, eventId);
   const ids: string[] = Array.isArray(body.passIds) ? body.passIds.slice(0, 500) : [];
   if (ids.length === 0) throw new ApiError(400, 'VALIDATION', 'აირჩიეთ ბილეთები');
-  const map = await getMany(C.passes, ids);
+  const fresh = Date.now() - 10 * 60_000;
+  const cached = new Map<string, Row>();
+  ids.forEach((id) => {
+    const hit = recentRows.get(id);
+    if (hit && hit.at > fresh) cached.set(id, hit.row);
+  });
+  const map = await getMany(C.passes, ids.filter((id) => !cached.has(id)));
+  cached.forEach((row, id) => map.set(id, row));
   const rows = ids.map((id) => map.get(id)).filter((p): p is Row => Boolean(p && p.event_id === eventId && p.status === 'active' && p.qr_token));
   const decorated = await decoratePasses(rows);
   const items = await Promise.all(decorated.map(async (p, i) => ({ pass: p, qrDataUrl: await qrDataUrl(String(rows[i].qr_token), 420) })));
@@ -390,6 +426,7 @@ export async function markPasses(eventId: string, body: Row) {
   const u = await requirePerm('pass:issue');
   await assertEventAccess(u, eventId);
   const ids: string[] = Array.isArray(body.passIds) ? body.passIds.slice(0, 5000) : [];
+  const batchIds: string[] = Array.isArray(body.batchIds) ? body.batchIds.slice(0, 200) : [];
   const action = body.action === 'share' ? 'share' : 'download';
   const via = String(body.via || '').slice(0, 30) || null;
   const now = nowIso();
@@ -397,6 +434,10 @@ export async function markPasses(eventId: string, body: Row) {
     action === 'share'
       ? { shared_at: now, shared_via: via, shared_by: u.id, share_count: increment(1) }
       : { downloaded_at: now, downloaded_by: u.id, download_count: increment(1) };
-  await commitInChunks(ids.map((id) => (b: WriteBatch) => b.update(ref(C.passes, id), data)));
-  return { ok: true, count: ids.length, at: now };
+  // whole batches: one write on the batch instead of one per ticket
+  const batchOps = action === 'download'
+    ? batchIds.map((id) => (b: WriteBatch) => b.set(ref(C.batches, id), { downloaded_at: now, downloaded_by: u.id, download_count: increment(1) }, { merge: true }))
+    : [];
+  await commitInChunks([...batchOps, ...ids.map((id) => (b: WriteBatch) => b.update(ref(C.passes, id), data))]);
+  return { ok: true, count: ids.length, batches: batchOps.length, at: now };
 }

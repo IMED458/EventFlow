@@ -349,12 +349,33 @@ test('3500-ticket batch: real count, full list numbered 1..3500', async () => {
   assert.equal(big.issuedCount, 3500);
   const batches = await call('GET', `/events/${eventId}/batches`);
   assert.equal(batches.batches.find((b: any) => b.id === big.batchId).count, 3500);
-  const list = await call('GET', `/events/${eventId}/passes?batchId=${big.batchId}`);
-  assert.equal(list.passes.length, 3500);
-  assert.deepEqual(list.passes.slice(0, 3).map((p: any) => p.batch_index), [1, 2, 3]);
-  assert.equal(list.passes[3499].batch_index, 3500);
+  // paged: 300 at a time, in 1..N order, nothing skipped
+  const seen: number[] = [];
+  let page = await call('GET', `/events/${eventId}/passes?batchId=${big.batchId}&limit=300`);
+  assert.equal(page.total, 3500);
+  assert.equal(page.passes.length, 300);
+  seen.push(...page.passes.map((p: any) => p.batch_index));
+  while (page.hasMore) {
+    page = await call('GET', `/events/${eventId}/passes?batchId=${big.batchId}&limit=300&after=${seen[seen.length - 1]}`);
+    seen.push(...page.passes.map((p: any) => p.batch_index));
+  }
+  assert.deepEqual(seen, Array.from({ length: 3500 }, (_, i) => i + 1));
   const all = await call('GET', `/events/${eventId}/passes`);
   assert.ok(all.total >= 3500);
+  assert.equal(all.passes.length, 100);
+
+  // whole-batch download: one write on the batch, every ticket shows as downloaded
+  const ids = (await call('GET', `/events/${eventId}/passes?ids=active&batchId=${big.batchId}`)).ids;
+  assert.equal((await call('POST', `/events/${eventId}/passes/bulk-qr`, { passIds: ids.slice(0, 5) })).items.length, 5);
+  const mark = await call('POST', `/events/${eventId}/passes/mark`, { passIds: [], batchIds: [big.batchId], action: 'download' });
+  assert.equal(mark.batches, 1);
+  const after = await call('GET', `/events/${eventId}/passes?batchId=${big.batchId}&limit=20&after=3480`);
+  assert.equal(after.passes.length, 20);
+  assert.ok(after.passes.every((p: any) => p.downloaded_at));
+
+  // scanner's recent list reads only what it shows
+  const recent = await call('GET', `/events/${eventId}/checkin/logs?recent=8`);
+  assert.ok(recent.admissions.length <= 8);
   await logout();
 });
 

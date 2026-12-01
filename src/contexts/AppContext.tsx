@@ -234,12 +234,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [user, selectedEventId, refreshEventContext]);
 
-  // Live numbers: refresh every 60 s while the tab is visible.
+  // Live numbers: refresh every 2 min while the tab is visible (each refresh costs Firestore reads).
   useEffect(() => {
     if (!user || !selectedEventId) return;
     const timer = setInterval(() => {
       if (document.visibilityState === 'visible') refreshEventContext();
-    }, 60_000);
+    }, 120_000);
     return () => clearInterval(timer);
   }, [user, selectedEventId, refreshEventContext]);
 

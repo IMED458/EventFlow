@@ -98,7 +98,7 @@ on('POST', '/events/:id/checkin/verify', (m, b) => checkin.verify({ ...b, hintEv
 on('POST', '/events/:id/checkin/admit', (_m, b) => checkin.admit(b));
 on('POST', '/events/:id/checkin/manual-guest', (m, b) => checkin.manualGuest(m[1], b));
 on('POST', '/events/:id/checkin/reverse', (m, b) => checkin.reverse(m[1], b));
-on('GET', '/events/:id/checkin/logs', (m) => checkin.logs(m[1]));
+on('GET', '/events/:id/checkin/logs', (m, _b, p) => checkin.logs(m[1], p));
 on('GET', '/events/:id/audit-logs', (m) => checkin.auditLogs(m[1]));
 
 // invitation link — admin
