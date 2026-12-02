@@ -3,6 +3,7 @@ import { jsPDF } from 'jspdf';
 import { ArrowLeft, CalendarDays, Check, Download, FileDown, LoaderCircle, LogOut, MapPin, QrCode, ShieldCheck, Ticket } from 'lucide-react';
 import { InvitationTemplate, generateSingleInvitationPng } from '../lib/invitationRenderer';
 import { fallbackInviteTemplate, toPassPayload } from '../lib/inviteDesign';
+import { saveTickets, useGalleryTap } from '../lib/saveTickets';
 import { request } from '../firebase/api';
 
 type Lang = 'ka' | 'en';
@@ -21,6 +22,10 @@ interface PublicEvent {
   smsRequired: boolean;
   registrationDeadline: string | null;
   registrationStart: string | null;
+  // personal link: a fixed number of tickets for one person
+  personal?: boolean;
+  fixedQuantity?: number;
+  claimed?: boolean;
 }
 
 interface GuestPass {
@@ -59,6 +64,7 @@ const ERRORS: Record<string, { ka: string; en: string }> = {
   REGISTRATION_ENDED: { ka: 'რეგისტრაციის ვადა ამოიწურა.', en: 'The registration deadline has passed.' },
   NOT_REGISTERED: { ka: 'ამ ნომერზე მოსაწვევი არ არის რეგისტრირებული.', en: 'No invitations are registered for this number.' },
   TRY_AGAIN: { ka: 'სცადეთ ხელახლა.', en: 'Please try again.' },
+  LINK_USED: { ka: 'ეს პერსონალური ლინკი უკვე გამოყენებულია. თუ თქვენ ხართ, დააჭირეთ „უკვე გაქვთ მოსაწვევი?“ და შეიყვანეთ ნომერი.', en: 'This personal link has already been used. If it was you, tap “Already have an invitation?” and enter your number.' },
   ALREADY_REGISTERED_UNVERIFIED: { ka: 'ეს ნომერი უკვე რეგისტრირებულია. გახსენით ლინკი იმ მოწყობილობაზე, სადაც დარეგისტრირდით, ან დაუკავშირდით ორგანიზატორს.', en: 'This number is already registered. Open the link on the device you registered with, or contact the organizer.' },
   SESSION_EXPIRED: { ka: 'გთხოვთ, ნომერი თავიდან დაადასტუროთ.', en: 'Please verify your phone number again.' },
 };
@@ -126,6 +132,10 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
   const [payload, setPayload] = useState<PassesPayload | null>(null);
   const [images, setImages] = useState<Record<string, string>>({});
   const [downloading, setDownloading] = useState(false);
+  const [shown, setShown] = useState(20); // big sets (e.g. 500) are shown 20 at a time
+  const [saving, setSaving] = useState<{ done: number; total: number } | null>(null);
+  const saveAbort = useRef<AbortController | null>(null);
+  const gallery = useGalleryTap(lang);
   const codeRef = useRef<HTMLInputElement>(null);
 
   const loadPasses = useCallback(async (session: string) => {
@@ -150,6 +160,7 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
           }
         }
         if (res.event.availability !== 'open') setLookup(true);
+        if (res.event.personal && !res.event.claimed) setForm((f) => ({ ...f, quantity: Number(res.event.fixedQuantity || 1) }));
       } catch {
         setNotFound(true);
       } finally {
@@ -174,8 +185,9 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
     if (!payload || !event) return;
     let cancelled = false;
     (async () => {
-      const out: Record<string, string> = {};
-      for (const p of payload.passes) {
+      const out: Record<string, string> = { ...images };
+      for (const p of payload.passes.slice(0, shown)) {
+        if (out[p.id]) continue;
         if (!p.qrDataUrl) continue;
         try {
           out[p.id] = await generateSingleInvitationPng(
@@ -197,7 +209,8 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
     return () => {
       cancelled = true;
     };
-  }, [payload, event, templateFor]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [payload, event, templateFor, shown]);
 
   const fieldErrors = useMemo(() => {
     const e: Record<string, string> = {};
@@ -305,6 +318,40 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
     a.click();
   };
 
+  const saveAll = async (format: 'zip' | 'png') => {
+    if (!payload || !event || saving) return;
+    const items = payload.passes
+      .filter((p) => p.qrDataUrl && p.status !== 'revoked' && p.status !== 'expired')
+      .map((p) => ({
+        pass: {
+          id: p.id, ticket_number: p.ticketNumber, guest_name: `${payload.guest.firstName} ${payload.guest.lastName}`.trim(),
+          event_name: event.name, start_at: event.startAt, venue_name: event.venueName,
+          template_id: p.templateId || payload.defaultTemplateId, batch_index: p.number, allowed_admissions: 1,
+        },
+        qrDataUrl: String(p.qrDataUrl),
+      }));
+    if (!items.length) return;
+    const controller = new AbortController();
+    saveAbort.current = controller;
+    setSaving({ done: 0, total: items.length });
+    try {
+      const n = await saveTickets(items, {
+        format, templates: payload.templates, fallbackTemplateId: payload.defaultTemplateId, label: 'invitations',
+        onProgress: (done, total) => setSaving({ done, total }), signal: controller.signal, askTap: gallery.request,
+      });
+      setNotice(L(`შენახულია ${n} მოსაწვევი.`, `${n} invitations saved.`));
+    } catch (e) {
+      if (!controller.signal.aborted && (e as Error)?.name !== 'AbortError') setError(errText(e));
+    } finally {
+      saveAbort.current = null;
+      setSaving(null);
+    }
+  };
+  const stopSaving = () => {
+    saveAbort.current?.abort();
+    gallery.cancel();
+  };
+
   const downloadPdf = async () => {
     if (!payload) return;
     const valid = payload.passes.filter((p) => images[p.id]);
@@ -399,7 +446,7 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
           <section className="rounded-3xl border border-stone-200 bg-white p-6 shadow-[0_1px_0_rgba(0,0,0,0.02)] sm:p-8">
             {!isOpen && (
               <div className="mb-6 rounded-2xl bg-amber-50 px-4 py-3 text-sm text-amber-900">
-                {closedReason[event.availability]}
+                {event.personal && event.claimed ? L('ეს პერსონალური ლინკი უკვე გამოყენებულია.', 'This personal link has already been used.') : closedReason[event.availability]}
                 <span className="block text-amber-800/80">{L('თუ უკვე დარეგისტრირდით, შეიყვანეთ ნომერი და ნახეთ თქვენი მოსაწვევები.', 'Already registered? Enter your number to see your invitations.')}</span>
               </div>
             )}
@@ -441,7 +488,14 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
                   <span className="mt-1 block text-xs text-stone-400">{L('უცხოური ნომრისთვის მიუთითეთ ქვეყნის კოდი.', 'For non-Georgian numbers, include the country code.')}</span>
                 )}
               </label>
-              {!lookup && (
+              {!lookup && event.personal && (
+                <div className="rounded-2xl bg-stone-900 px-4 py-4 text-white">
+                  <span className="block text-[11px] font-bold uppercase tracking-[0.18em] text-white/60">{L('თქვენთვის მომზადებულია', 'Prepared for you')}</span>
+                  <span className="mt-1 block text-2xl font-bold tabular-nums">{event.fixedQuantity} {L('მოსაწვევი', 'invitations')}</span>
+                  <span className="mt-0.5 block text-xs text-white/70">{L('შეიყვანეთ მონაცემები და ყველა მოსაწვევი მაშინვე შეიქმნება.', 'Enter your details and all invitations are created at once.')}</span>
+                </div>
+              )}
+              {!lookup && !event.personal && (
                 <div>
                   <span className="mb-1.5 block text-xs font-semibold text-stone-600">{L('მოსაწვევების რაოდენობა', 'Number of invitations')} *</span>
                   <div className="grid grid-cols-4 gap-2 sm:grid-cols-6">
@@ -569,14 +623,35 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
               </div>
             ) : (
               <>
-                {payload.passes.some((p) => images[p.id]) && (
-                  <button type="button" onClick={downloadPdf} disabled={downloading} className="mb-4 flex h-12 w-full items-center justify-center gap-2 rounded-xl bg-stone-900 text-sm font-bold text-white hover:bg-stone-800 disabled:opacity-60">
-                    {downloading ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <FileDown className="h-4 w-4" />}
-                    {L('ყველას ჩამოტვირთვა PDF-ად', 'Download all as PDF')}
-                  </button>
+                {payload.passes.length > 1 && (
+                  <div className="mb-4 grid gap-2">
+                    {saving ? (
+                      <div className="flex items-center gap-3 rounded-xl bg-white p-3 shadow-sm ring-1 ring-stone-200">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex justify-between text-xs font-semibold"><span>{L('მზადდება…', 'Preparing…')}</span><span>{Math.round((saving.done / saving.total) * 100)}%</span></div>
+                          <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-stone-100"><div className="h-full rounded-full bg-stone-900 transition-all" style={{ width: `${(saving.done / saving.total) * 100}%` }} /></div>
+                        </div>
+                        <button type="button" onClick={stopSaving} className="rounded-lg border border-stone-200 px-3 py-2 text-xs font-bold text-rose-600">{L('შეჩერება', 'Stop')}</button>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2">
+                        <button type="button" onClick={() => saveAll('zip')} className="flex h-12 items-center justify-center gap-2 rounded-xl bg-stone-900 text-sm font-bold text-white hover:bg-stone-800">
+                          <FileDown className="h-4 w-4" />{L(`ყველა — ZIP (${payload.passes.length})`, `All — ZIP (${payload.passes.length})`)}
+                        </button>
+                        <button type="button" onClick={() => saveAll('png')} className="flex h-12 items-center justify-center gap-2 rounded-xl border-2 border-stone-900 text-sm font-bold text-stone-900 hover:bg-stone-100">
+                          <Download className="h-4 w-4" />{L('PNG — გალერეაში', 'PNG — to gallery')}
+                        </button>
+                      </div>
+                    )}
+                    {payload.passes.length <= 30 && payload.passes.some((p) => images[p.id]) && !saving && (
+                      <button type="button" onClick={downloadPdf} disabled={downloading} className="text-xs font-semibold text-stone-500 underline disabled:opacity-60">
+                        {L('ან ყველა ერთ PDF-ად', 'or all in one PDF')}
+                      </button>
+                    )}
+                  </div>
                 )}
                 <div className="space-y-5">
-                  {payload.passes.map((p) => {
+                  {payload.passes.slice(0, shown).map((p) => {
                     const blocked = p.status === 'revoked' || p.status === 'expired';
                     return (
                       <article key={p.id} className="overflow-hidden rounded-3xl border border-stone-200 bg-white">
@@ -611,6 +686,12 @@ export const PublicInvitePage: React.FC<{ token: string }> = ({ token }) => {
                     );
                   })}
                 </div>
+                {payload.passes.length > shown && (
+                  <button type="button" onClick={() => setShown((n) => n + 20)} className="mt-5 flex h-12 w-full items-center justify-center rounded-xl border border-stone-300 bg-white text-sm font-bold text-stone-800 hover:bg-stone-100">
+                    {L(`მეტის ჩვენება (${shown} / ${payload.passes.length})`, `Show more (${shown} / ${payload.passes.length})`)}
+                  </button>
+                )}
+                {gallery.modal}
                 <p className="mt-6 text-center text-xs text-stone-400">
                   {L('თითო QR კოდი შესასვლელში მხოლოდ ერთხელ მუშაობს. არ გაუზიაროთ უცნობებს.', 'Each QR code works once at the entrance. Do not share it with strangers.')}
                 </p>

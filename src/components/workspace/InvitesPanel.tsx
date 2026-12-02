@@ -9,6 +9,7 @@ import { InvitationTemplate, downloadBulkInvitationsPdf } from '../../lib/invita
 import { fallbackInviteTemplate } from '../../lib/inviteDesign';
 import { formatPhone, splitFullName } from '../../lib/phone';
 import { num } from '../../lib/num';
+import { InviteLinksSection } from './InviteLinksSection';
 
 interface InviteOverview {
   settings: {
@@ -31,7 +32,7 @@ interface InviteOverview {
 
 interface Registration {
   id: string; firstName: string; lastName: string; phone: string; phoneMasked: string; verified: boolean;
-  status: 'active' | 'blocked'; source: 'public' | 'admin'; requested: number; total: number; used: number;
+  status: 'active' | 'blocked'; source: 'public' | 'admin' | 'personal_link'; requested: number; total: number; used: number;
   active: number; revoked: number; createdAt: string;
 }
 
@@ -381,9 +382,9 @@ export const InvitesPanel: React.FC = () => {
           <section className="surface-card p-5">
             <h3 className="text-sm font-bold">{L('მოსაწვევების ტევადობა', 'Invitation capacity')}</h3>
             <div className="mt-3 grid grid-cols-3 gap-3 text-center">
-              <Stat label={L('სულ', 'Total')} value={s.totalLimit} />
+              <Stat label={L('სულ', 'Total')} value={s.totalLimit || '∞'} />
               <Stat label={L('გაცემული', 'Issued')} value={s.allocated} />
-              <Stat label={L('თავისუფალი', 'Available')} value={s.available} accent />
+              <Stat label={L('თავისუფალი', 'Available')} value={s.totalLimit ? s.available : '∞'} accent />
             </div>
             <div className="mt-4 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
               <div className="h-full rounded-full bg-indigo-500 transition-all" style={{ width: `${Math.min(100, s.allocatedPercent)}%` }} />
@@ -398,6 +399,9 @@ export const InvitesPanel: React.FC = () => {
           </section>
         </div>
       )}
+
+      {/* All links: shared + personal */}
+      <InviteLinksSection onChanged={() => void refreshAll()} onOpenRegistration={(id) => void openDetail(id)} />
 
       {/* Settings */}
       {canEditSettings && (
@@ -422,7 +426,7 @@ export const InvitesPanel: React.FC = () => {
                 {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
               </select>
             </Field>
-            <Field label={L('მოსაწვევების საერთო ლიმიტი', 'Total invitation limit')}>
+            <Field label={L('საერთო ლიმიტი (0 = ლიმიტის გარეშე)', 'Total limit (0 = no limit)')}>
               <input type="number" min={0} value={form.totalLimit} onChange={(e) => setForm({ ...form, totalLimit: num(e.target.value) })} className="field tabular-nums" />
             </Field>
             <Field label={L('მაქს. ერთ ნომერზე', 'Max per phone number')}>
@@ -445,7 +449,7 @@ export const InvitesPanel: React.FC = () => {
       )}
 
       {/* Guests */}
-      {configured && (
+      {(configured || regs.length > 0) && (
         <section className="surface-card overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 p-4 dark:border-slate-800">
             <h3 className="text-sm font-bold">{L('რეგისტრირებული სტუმრები', 'Registered guests')} <span className="font-mono text-xs text-slate-400">({regs.length})</span></h3>
@@ -514,7 +518,7 @@ export const InvitesPanel: React.FC = () => {
                     <tr key={r.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
                       <td className="px-4 py-3">
                         <button type="button" onClick={() => openDetail(r.id)} className="text-left font-semibold hover:text-indigo-600">{r.firstName} {r.lastName}</button>
-                        <span className="block text-[11px] text-slate-400">{r.source === 'admin' ? L('დაამატა ადმინმა', 'Added by admin') : L('საჯარო ლინკი', 'Public link')} · {r.createdAt.slice(0, 16).replace('T', ' ')}</span>
+                        <span className="block text-[11px] text-slate-400">{r.source === 'admin' ? L('დაამატა ადმინმა', 'Added by admin') : r.source === 'personal_link' ? L('პერსონალური ლინკი', 'Personal link') : L('საჯარო ლინკი', 'Public link')} · {r.createdAt.slice(0, 16).replace('T', ' ')}</span>
                       </td>
                       <td className="px-4 py-3 font-mono text-xs">{r.phoneMasked}{r.verified && <span className="ml-1.5 text-emerald-600" title="Verified">✓</span>}</td>
                       <td className="px-4 py-3 text-right tabular-nums font-semibold">{r.total}</td>
@@ -680,7 +684,7 @@ export const InvitesPanel: React.FC = () => {
   );
 };
 
-const Stat: React.FC<{ label: string; value: number; accent?: boolean; small?: boolean }> = ({ label, value, accent, small }) => (
+const Stat: React.FC<{ label: string; value: number | string; accent?: boolean; small?: boolean }> = ({ label, value, accent, small }) => (
   <div>
     <p className={`font-bold tabular-nums ${small ? 'text-lg' : 'text-2xl'} ${accent ? 'text-indigo-600 dark:text-indigo-400' : ''}`}>{value}</p>
     <p className="text-[11px] text-slate-500">{label}</p>

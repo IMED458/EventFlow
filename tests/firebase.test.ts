@@ -430,3 +430,65 @@ test('invite link: cancel keeps invitations valid, delete removes link and its i
   assert.equal((await call('GET', `/events/${id}/invites`)).settings.token, null);
   await logout();
 });
+
+test('several links: personal link with a fixed 500 tickets, extra shared links, no limit', async () => {
+  await loginAs(ADMIN);
+  const id = (await call('POST', '/events', { name: 'Links Event', venueName: 'Hall', startAt: '2030-09-01T19:00', endAt: '2030-09-02T01:00', totalCapacity: 10000, hasVip: false })).event.id;
+  // shared link with no total limit (0)
+  const s = await call('PUT', `/events/${id}/invites/settings`, { enabled: true, totalLimit: 0, maxPerPhone: 3 });
+  const main = s.settings.token;
+  assert.equal(s.availability, 'open');
+
+  // personal link: exactly 500 tickets for one person
+  const personal = (await call('POST', `/events/${id}/invites/links`, { kind: 'personal', label: 'ნიკა', quantity: 500 })).token;
+  const extra = (await call('POST', `/events/${id}/invites/links`, { kind: 'common', label: 'Facebook' })).token;
+  await logout();
+
+  const pe = (await call('GET', `/public/invite/${personal}`)).event;
+  assert.equal(pe.personal, true);
+  assert.equal(pe.fixedQuantity, 500);
+  assert.equal(pe.claimed, false);
+  const reg = await call('POST', `/public/invite/${personal}/start`, { firstName: 'ნიკა', lastName: 'ბერიძე', phone: '599111222', quantity: 1 });
+  assert.equal(reg.result.created, 500);
+  const mine = await call('GET', `/public/invite/${personal}/passes`, { session: reg.sessionToken });
+  assert.equal(mine.passes.length, 500);
+  assert.equal(new Set(mine.passes.map((p: any) => p.ticketNumber)).size, 500);
+  // the link is used: someone else cannot take it, the owner sees their tickets again
+  assert.equal((await call('GET', `/public/invite/${personal}`)).event.claimed, true);
+  await expectError(call('POST', `/public/invite/${personal}/start`, { firstName: 'სხვა', lastName: 'პირი', phone: '599333444', quantity: 1 }), 'LINK_USED');
+  const again = await call('POST', `/public/invite/${personal}/start`, { phone: '599111222', lookup: true });
+  assert.equal(again.result.alreadyRegistered, true);
+  // the same person can still register on the shared link separately
+  const shared = await call('POST', `/public/invite/${extra}/start`, { firstName: 'ნიკა', lastName: 'ბერიძე', phone: '599111222', quantity: 2 });
+  assert.equal(shared.result.created, 2);
+  await call('POST', `/public/invite/${main}/start`, { firstName: 'ანა', lastName: 'გელაშვილი', phone: '599555666', quantity: 3 });
+
+  await loginAs(ADMIN);
+  const links = (await call('GET', `/events/${id}/invites/links`)).links;
+  assert.equal(links.length, 3);
+  assert.equal(links[0].main, true);
+  const p = links.find((l: any) => l.token === personal);
+  assert.equal(p.status, 'used');
+  assert.equal(p.claimedBy.name, 'ნიკა ბერიძე');
+  assert.equal(links.find((l: any) => l.token === extra).registrations, 1);
+  assert.equal(links.find((l: any) => l.token === main).registrations, 1);
+
+  // cancel / restore one shared link: the others keep working
+  await call('POST', `/events/${id}/invites/links/${extra}/status`, { active: false });
+  await expectError(call('GET', `/public/invite/${extra}`), 'LINK_NOT_FOUND');
+  assert.equal((await call('GET', `/public/invite/${main}`)).event.availability, 'open');
+  await call('POST', `/events/${id}/invites/links/${extra}/status`, { active: true });
+  assert.equal((await call('GET', `/public/invite/${extra}`)).event.availability, 'open');
+
+  // delete the personal link with its tickets: its QR codes stop working, the rest stay
+  const qr = (await call('GET', `/events/${id}/passes/${mine.passes[0].id}/qr`)).qrToken;
+  const del = await call('POST', `/events/${id}/invites/links/${personal}/delete`);
+  assert.equal(del.deleted, 500);
+  assert.equal((await call('POST', '/checkin/verify', { code: qr })).status, 'INVALID');
+  assert.equal((await call('GET', `/events/${id}/invites/links`)).links.length, 2);
+  // deleting the main link keeps the other links working
+  await call('POST', `/events/${id}/invites/delete`);
+  await expectError(call('GET', `/public/invite/${main}`), 'LINK_NOT_FOUND');
+  await logout();
+  assert.equal((await call('GET', `/public/invite/${extra}`)).event.availability, 'open'); // other links keep working
+});

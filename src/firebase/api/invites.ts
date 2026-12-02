@@ -26,14 +26,16 @@ const toDate = (v: unknown): Date | null => (v instanceof Timestamp ? v.toDate()
 const toIso = (v: unknown) => toDate(v)?.toISOString() ?? null;
 
 export function availability(inv: Row | null, now = new Date()): Availability {
-  if (!inv || inv.enabled !== true || !inv.token) return 'disabled';
+  // shared links work while sharing is on, even if the main link itself was deleted
+  if (!inv || inv.enabled !== true) return 'disabled';
   if (inv.status === 'closed') return 'closed';
   if (inv.status === 'paused') return 'paused';
   const start = toDate(inv.reg_start);
   const end = toDate(inv.reg_deadline);
   if (start && start > now) return 'not_started';
   if (end && end < now) return 'ended';
-  if (Number(inv.allocated || 0) >= Number(inv.limit || 0)) return 'full';
+  // limit 0 = no limit
+  if (Number(inv.limit || 0) > 0 && Number(inv.allocated || 0) >= Number(inv.limit || 0)) return 'full';
   return 'open';
 }
 
@@ -47,17 +49,42 @@ function randomLinkToken() {
 
 // ── guest side (no login) ──────────────────────────────────────────────────
 
-async function inviteByToken(token: string) {
+/**
+ * A token is either the event's main shared link (invites.token), an extra
+ * shared link, or a personal link (fixed number of tickets, one recipient).
+ */
+async function resolveLink(token: string): Promise<{ inv: Row; link: Row; personal: boolean }> {
   if (!token || token.length > 64) throw new ApiError(404, 'LINK_NOT_FOUND', 'Invitation link not found');
   const link = await getRow(C.inviteLinks, token);
   const inv = link ? await getRow(C.invites, String(link.event_id)) : null;
-  if (!inv || inv.enabled !== true || inv.token !== token) throw new ApiError(404, 'LINK_NOT_FOUND', 'Invitation link not found');
-  return inv;
+  if (!link || !inv || link.status === 'cancelled') throw new ApiError(404, 'LINK_NOT_FOUND', 'Invitation link not found');
+  const personal = link.kind === 'personal';
+  if (!personal) {
+    if (inv.enabled !== true) throw new ApiError(404, 'LINK_NOT_FOUND', 'Invitation link not found');
+    if (link.kind !== 'common' && inv.token !== token) throw new ApiError(404, 'LINK_NOT_FOUND', 'Invitation link not found');
+  }
+  return { inv, link, personal };
+}
+async function inviteByToken(token: string) {
+  return (await resolveLink(token)).inv;
 }
 
 export async function publicEvent(token: string) {
-  const inv = await inviteByToken(token);
+  const { inv, link, personal } = await resolveLink(token);
   const e = inv.event || {};
+  if (personal) {
+    return {
+      event: {
+        name: e.name, description: e.description, coverImageUrl: e.cover_image_url, venueName: e.venue_name, location: e.location,
+        startAt: e.start_at, endAt: e.end_at,
+        availability: (link.registration_id ? 'closed' : 'open') as Availability,
+        maxPerPhone: Number(link.quantity || 1),
+        available: Number(link.quantity || 1),
+        smsRequired: false, registrationDeadline: null, registrationStart: null,
+        personal: true, fixedQuantity: Number(link.quantity || 1), claimed: Boolean(link.registration_id), label: link.label || '',
+      },
+    };
+  }
   return {
     event: {
       name: e.name,
@@ -69,7 +96,7 @@ export async function publicEvent(token: string) {
       endAt: e.end_at,
       availability: availability(inv),
       maxPerPhone: Number(inv.max_per_phone || 1),
-      available: Math.max(0, Number(inv.limit || 0) - Number(inv.allocated || 0)),
+      available: Number(inv.limit || 0) > 0 ? Math.max(0, Number(inv.limit || 0) - Number(inv.allocated || 0)) : null,
       smsRequired: false,
       registrationDeadline: toIso(inv.reg_deadline),
       registrationStart: toIso(inv.reg_start),
@@ -82,7 +109,9 @@ export async function publicEvent(token: string) {
  * the identity. The same phone never gets new passes: it sees its old ones.
  */
 export async function publicRegister(token: string, body: Row) {
-  const inv = await inviteByToken(token);
+  const resolved = await resolveLink(token);
+  if (resolved.personal) return personalRegister(token, resolved.inv, resolved.link, body);
+  const inv = resolved.inv;
   const eventId = String(inv.id);
   const lookup = body.lookup === true;
   const phone = normalizePhone(String(body.phone || ''));
@@ -131,10 +160,10 @@ export async function publicRegister(token: string, body: Row) {
       const state = availability(fresh);
       if (state === 'full') throw new ApiError(409, 'CAPACITY_FULL', 'Registration is now closed. All available invitations have been claimed.', { available: 0 });
       if (state !== 'open') throw new ApiError(403, `REGISTRATION_${state.toUpperCase()}`, 'Registration is not open for new guests.');
-      const available = Number(fresh.limit) - Number(fresh.allocated || 0);
+      const available = Number(fresh.limit || 0) > 0 ? Number(fresh.limit) - Number(fresh.allocated || 0) : Infinity;
       if (qty > available) throw new ApiError(409, 'QUANTITY_UNAVAILABLE', `Only ${available} invitation(s) are still available.`, { available });
       tx.set(ref(C.registrations, key), {
-        event_id: eventId, first_name: first, last_name: last, phone, status: 'active', source: 'public',
+        event_id: eventId, first_name: first, last_name: last, phone, status: 'active', source: 'public', link_token: token,
         requested: qty, pass_ids: passes.map((p) => p.id), created_at: nowIso(), updated_at: nowIso(), verified: false,
         search_tokens: searchTokens(holder),
       });
@@ -154,7 +183,7 @@ export async function publicRegister(token: string, body: Row) {
     const again = await getRow(C.invites, eventId);
     const state = availability(again);
     if (state === 'full') throw new ApiError(409, 'CAPACITY_FULL', 'Registration is now closed. All available invitations have been claimed.', { available: 0 });
-    const available = Math.max(0, Number(again?.limit || 0) - Number(again?.allocated || 0));
+    const available = Number(again?.limit || 0) > 0 ? Math.max(0, Number(again?.limit || 0) - Number(again?.allocated || 0)) : Infinity;
     if (qty > available) throw new ApiError(409, 'QUANTITY_UNAVAILABLE', `Only ${available} invitation(s) are still available.`, { available });
     if (await getRow(C.registrations, key)) return { step: 'done', sessionToken: key, result: { registrationId: key, alreadyRegistered: true, preassigned: false, created: 0 } };
     throw new ApiError(503, 'TRY_AGAIN', 'Please try again.');
@@ -175,7 +204,11 @@ export async function publicPasses(token: string, session: string) {
   const inv = await inviteByToken(token);
   const reg = session ? await getRow(C.registrations, session) : null;
   if (!reg || reg.event_id !== inv.id) throw new ApiError(401, 'SESSION_EXPIRED', 'Please enter your phone number again');
-  const passMap = await getMany(C.passes, reg.pass_ids || []);
+  let passMap = await getMany(C.passes, reg.pass_ids || []);
+  if (reg.link_kind === 'personal' && passMap.size < (reg.pass_ids || []).length) {
+    await writeMissingPasses(inv, reg, passMap);
+    passMap = await getMany(C.passes, reg.pass_ids || []);
+  }
   const rows = (reg.pass_ids || []).map((id: string) => passMap.get(id)).filter(Boolean) as Row[];
   rows.sort((a, b) => String(a.issued_at).localeCompare(String(b.issued_at)));
   const passes = await Promise.all(
@@ -628,8 +661,8 @@ export async function disableInviteLink(eventId: string) {
   const inv = await getRow(C.invites, eventId);
   if (!inv) throw new ApiError(404, 'NOT_CONFIGURED', 'ლინკი არ არსებობს');
   await commitInChunks([
+    // the link record stays (so it can be switched back on from the list); a disabled link does not open
     (b) => b.update(ref(C.invites, eventId), { enabled: false, updated_at: nowIso() }),
-    (b) => b.delete(ref(C.inviteLinks, String(inv.token))),
     auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'INVITE_LINK_DISABLED', targetType: 'event', targetId: eventId }),
   ]);
   return overview(eventId);
@@ -644,20 +677,217 @@ export async function deleteInviteLink(eventId: string) {
   await assertEventAccess(u, eventId);
   const inv = await getRow(C.invites, eventId);
   if (!inv) throw new ApiError(404, 'NOT_CONFIGURED', 'ლინკი არ არსებობს');
-  const regs = await byEvent(C.registrations, eventId);
+  const otherLinks = (await byEvent(C.inviteLinks, eventId)).filter((l) => l.kind && l.id !== inv.token);
+  const otherTokens = new Set(otherLinks.map((l) => l.id));
+  // the main link's own registrations (old ones carry no link token)
+  const regs = (await byEvent(C.registrations, eventId)).filter((r) => !r.link_token || !otherTokens.has(String(r.link_token)));
+  const { ops, passes } = await purgeRegistrations(eventId, regs);
+  if (inv.token) ops.push((b) => b.delete(ref(C.inviteLinks, String(inv.token))));
+  if (otherLinks.length) {
+    // other links still use the invitation settings: keep them, switch the main link off
+    ops.push((b) => b.update(ref(C.invites, eventId), { token: null, allocated: 0, updated_at: nowIso() }));
+  } else {
+    if (inv.category_id) {
+      const left = await byEvent(C.passes, eventId, where('category_id', '==', inv.category_id));
+      left.forEach((p) => ops.push((b) => b.delete(ref(C.passes, p.id))));
+      ops.push((b) => b.delete(ref(C.categories, String(inv.category_id))));
+    }
+    ops.push((b) => b.delete(ref(C.invites, eventId)));
+  }
+  ops.push(auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'INVITE_LINK_DELETED', targetType: 'event', targetId: eventId, after: { invitations: passes, registrations: regs.length } }));
+  await commitInChunks(ops);
+  invalidateStats(eventId);
+  return { deleted: passes, registrations: regs.length };
+}
+
+
+// ── several links per event ────────────────────────────────────────────────
+// inviteLinks/{token}: { event_id, kind: 'common' | 'personal', label, quantity,
+//   status: 'active' | 'cancelled', registration_id (personal, once used) }
+// The event's first shared link is invites.token (kind missing on old data).
+
+const MAX_PERSONAL = 5000;
+
+async function newInvitePass(inv: Row, id: string, holder: string, regId: string, index: number) {
+  const qr = newQrToken();
+  return {
+    event_id: String(inv.id), category_id: inv.category_id, guest_id: null, guest_list_id: null, holder_name: holder,
+    ticket_number: ticketNumber('INV'), pass_type: 'named_invitation', status: 'active', allowed_admissions: 1,
+    used_admissions: 0, used: false, allow_reentry: false, template_id: inv.template_id ?? null, issued_by: null,
+    issued_at: nowIso(), revoked_at: null, revoked_reason: null, revoked_by: null, notes: '', registration_id: regId,
+    issue_source: 'personal_link', link_index: index, qr_token: qr, qr_hash: await sha256Hex(qr), last_entry_at: null, last_gate_id: null,
+  };
+}
+
+/** Writes the tickets of a personal registration that are not in the database yet (safe to repeat). */
+async function writeMissingPasses(inv: Row, reg: Row, existing?: Map<string, Row>) {
+  const ids: string[] = reg.pass_ids || [];
+  const have = existing || (await getMany(C.passes, ids));
+  const holder = `${reg.first_name} ${reg.last_name}`.trim();
+  const ops: Array<(b: WriteBatch) => void> = [];
+  for (let i = 0; i < ids.length; i++) {
+    if (have.has(ids[i])) continue;
+    const data = await newInvitePass(inv, ids[i], holder, String(reg.id), i + 1);
+    ops.push((b) => b.set(ref(C.passes, ids[i]), data));
+  }
+  if (ops.length) await commitInChunks(ops);
+}
+
+/** Personal link: the first person to register gets exactly `quantity` tickets; then the link is used. */
+async function personalRegister(token: string, inv: Row, link: Row, body: Row) {
+  const eventId = String(inv.id);
+  const phone = normalizePhone(String(body.phone || ''));
+  if (!phone) throw new ApiError(400, 'INVALID_PHONE', 'Invalid phone number');
+  if (body.website) throw new ApiError(400, 'VALIDATION', 'Please fill in all fields correctly');
+  const key = await sha256Hex(`${token}|${phone}`);
+  const existing = await getRow(C.registrations, key);
+  if (existing) {
+    await writeMissingPasses(inv, existing);
+    return { step: 'done', sessionToken: key, result: { registrationId: key, alreadyRegistered: true, preassigned: false, created: 0 } };
+  }
+  if (body.lookup === true) throw new ApiError(404, 'NOT_REGISTERED', 'No invitations are registered for this number.');
+  if (link.registration_id) throw new ApiError(409, 'LINK_USED', 'This personal link has already been used.');
+  const first = String(body.firstName || '').trim();
+  const last = String(body.lastName || '').trim();
+  if (!first || !last || first.length > 80 || last.length > 80) throw new ApiError(400, 'VALIDATION', 'Please fill in all fields correctly');
+  const qty = Math.max(1, Math.min(MAX_PERSONAL, Number(link.quantity || 1)));
+  const passIds = Array.from({ length: qty }, () => genId('pass'));
+  const holder = `${first} ${last}`;
+
+  // claim the link and record the registration atomically; the tickets follow in chunks
+  const claimed = await runTransaction(db(), async (tx) => {
+    const l = await tx.get(ref(C.inviteLinks, token));
+    const r = await tx.get(ref(C.registrations, key));
+    if (r.exists()) return 'mine';
+    if (!l.exists() || l.data()?.status === 'cancelled') throw new ApiError(404, 'LINK_NOT_FOUND', 'Invitation link not found');
+    if (l.data()?.registration_id) throw new ApiError(409, 'LINK_USED', 'This personal link has already been used.');
+    tx.update(ref(C.inviteLinks, token), { registration_id: key, claimed_at: nowIso(), claimed_by: holder });
+    tx.set(ref(C.registrations, key), {
+      event_id: eventId, first_name: first, last_name: last, phone, status: 'active', source: 'personal_link',
+      link_token: token, link_kind: 'personal', requested: qty, pass_ids: passIds, created_at: nowIso(), updated_at: nowIso(),
+      verified: false, search_tokens: searchTokens(holder, phone),
+    });
+    return 'new';
+  });
+  const reg = (await getRow(C.registrations, key))!;
+  await writeMissingPasses(inv, reg, claimed === 'new' ? new Map() : undefined);
+  invalidateStats(eventId);
+  return { step: 'done', sessionToken: key, result: { registrationId: key, alreadyRegistered: claimed !== 'new', preassigned: false, created: claimed === 'new' ? qty : 0 } };
+}
+
+/** Makes sure the event has its invitation settings (category, design) so links can issue tickets. */
+async function ensureInviteBase(eventId: string, enableShared: boolean) {
+  const inv = await getRow(C.invites, eventId);
+  if (inv && (!enableShared || inv.enabled === true)) return inv;
+  const tpl = (await byEvent(C.templates, eventId))[0];
+  await saveInviteSettings(eventId, {
+    enabled: enableShared || inv?.enabled === true,
+    templateId: inv?.template_id ?? tpl?.id ?? null,
+    totalLimit: inv ? Number(inv.limit || 0) : 0,
+    maxPerPhone: inv ? Number(inv.max_per_phone || 4) : 4,
+    registrationStart: toIso(inv?.reg_start),
+    registrationDeadline: toIso(inv?.reg_deadline),
+  });
+  return (await getRow(C.invites, eventId))!;
+}
+
+export async function listLinks(eventId: string) {
+  const u = await requirePerm('pass:view');
+  await assertEventAccess(u, eventId);
+  const inv = await getRow(C.invites, eventId);
+  const links = (await byEvent(C.inviteLinks, eventId)).filter((l) => l.kind || l.id === inv?.token);
+  const claimed = await getMany(C.registrations, links.map((l) => l.registration_id));
+  const rows = await Promise.all(
+    links.map(async (l) => {
+      const personal = l.kind === 'personal';
+      const main = l.id === inv?.token;
+      const reg = personal ? claimed.get(l.registration_id) : null;
+      return {
+        token: l.id,
+        kind: personal ? 'personal' : 'common',
+        main,
+        label: String(l.label || (main ? 'მთავარი ლინკი' : '')),
+        quantity: personal ? Number(l.quantity || 0) : null,
+        status: l.status === 'cancelled' || (!personal && inv?.enabled !== true) ? 'cancelled' : personal && l.registration_id ? 'used' : 'active',
+        claimedBy: reg ? { name: `${reg.first_name} ${reg.last_name}`.trim(), phone: maskPhone(reg.phone), registrationId: reg.id, at: l.claimed_at || reg.created_at } : null,
+        registrations: personal ? (reg ? 1 : 0) : await countWhere(C.registrations, where('event_id', '==', eventId), where('link_token', '==', l.id)),
+        createdAt: String(l.created_at || ''),
+      };
+    })
+  );
+  rows.sort((a, b) => Number(b.main) - Number(a.main) || b.createdAt.localeCompare(a.createdAt));
+  return { links: rows };
+}
+
+export async function createLink(eventId: string, body: Row) {
+  const u = await requirePerm('event:edit');
+  await assertEventAccess(u, eventId);
+  const personal = body.kind === 'personal';
+  const label = String(body.label || '').trim().slice(0, 80);
+  const qty = Math.floor(Number(body.quantity));
+  if (personal && !(qty >= 1 && qty <= MAX_PERSONAL)) throw new ApiError(400, 'VALIDATION', `ბილეთების რაოდენობა 1-დან ${MAX_PERSONAL}-მდე`);
+  await ensureInviteBase(eventId, !personal);
+  const token = randomLinkToken();
+  await commitInChunks([
+    (b) => b.set(ref(C.inviteLinks, token), {
+      event_id: eventId, kind: personal ? 'personal' : 'common', label, quantity: personal ? qty : null,
+      status: 'active', registration_id: null, created_by: u.id, created_at: nowIso(),
+    }),
+    auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'INVITE_LINK_CREATED', targetType: 'invite_link', targetId: token, after: { kind: personal ? 'personal' : 'common', label, quantity: personal ? qty : null } }),
+  ]);
+  return { token };
+}
+
+async function loadLink(eventId: string, token: string) {
+  const link = await getRow(C.inviteLinks, token);
+  if (!link || link.event_id !== eventId) throw new ApiError(404, 'LINK_NOT_FOUND', 'ლინკი ვერ მოიძებნა');
+  return link;
+}
+
+/** Cancel (or turn back on) one link. Tickets already issued stay valid. */
+export async function setLinkStatus(eventId: string, token: string, body: Row) {
+  const u = await requirePerm('event:edit');
+  await assertEventAccess(u, eventId);
+  const inv = await getRow(C.invites, eventId);
+  if (token === inv?.token) {
+    if (body.active) await ensureInviteBase(eventId, true);
+    else await disableInviteLink(eventId);
+    return { ok: true };
+  }
+  await loadLink(eventId, token);
+  await commitInChunks([
+    (b) => b.update(ref(C.inviteLinks, token), { status: body.active ? 'active' : 'cancelled', updated_at: nowIso() }),
+    auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: body.active ? 'INVITE_LINK_RESTORED' : 'INVITE_LINK_CANCELLED', targetType: 'invite_link', targetId: token }),
+  ]);
+  return { ok: true };
+}
+
+/** Removes registrations, their tickets and those tickets' entry records. */
+async function purgeRegistrations(eventId: string, regs: Row[]) {
   const passIds = new Set<string>(regs.flatMap((r) => (r.pass_ids || []) as string[]));
-  if (inv.category_id) (await byEvent(C.passes, eventId, where('category_id', '==', inv.category_id))).forEach((p) => passIds.add(p.id));
   const ops: Array<(b: WriteBatch) => void> = [];
   passIds.forEach((id) => ops.push((b) => b.delete(ref(C.passes, id))));
   regs.forEach((r) => ops.push((b) => b.delete(ref(C.registrations, r.id))));
-  for (const col of [C.admissions, C.scanAttempts, C.zoneLogs]) {
-    (await byEvent(col, eventId)).filter((r) => passIds.has(r.pass_id)).forEach((r) => ops.push((b) => b.delete(ref(col, r.id))));
+  if (passIds.size) {
+    for (const col of [C.admissions, C.scanAttempts, C.zoneLogs]) {
+      (await byEvent(col, eventId)).filter((r) => passIds.has(r.pass_id)).forEach((r) => ops.push((b) => b.delete(ref(col, r.id))));
+    }
   }
-  if (inv.token) ops.push((b) => b.delete(ref(C.inviteLinks, String(inv.token))));
-  if (inv.category_id) ops.push((b) => b.delete(ref(C.categories, String(inv.category_id))));
-  ops.push((b) => b.delete(ref(C.invites, eventId)));
-  ops.push(auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'INVITE_LINK_DELETED', targetType: 'event', targetId: eventId, after: { invitations: passIds.size, registrations: regs.length } }));
+  return { ops, passes: passIds.size };
+}
+
+/** Deletes one link together with the registrations and tickets that came through it. */
+export async function deleteLink(eventId: string, token: string) {
+  const u = await requirePerm('event:edit');
+  await assertEventAccess(u, eventId);
+  const inv = await getRow(C.invites, eventId);
+  if (token === inv?.token) return deleteInviteLink(eventId);
+  await loadLink(eventId, token);
+  const regs = (await byEvent(C.registrations, eventId)).filter((r) => r.link_token === token);
+  const { ops, passes } = await purgeRegistrations(eventId, regs);
+  ops.push((b) => b.delete(ref(C.inviteLinks, token)));
+  ops.push(auditOp({ orgId: u.organizationId, eventId, actorId: u.id, action: 'INVITE_LINK_DELETED', targetType: 'invite_link', targetId: token, after: { invitations: passes, registrations: regs.length } }));
   await commitInChunks(ops);
   invalidateStats(eventId);
-  return { deleted: passIds.size, registrations: regs.length };
+  return { deleted: passes, registrations: regs.length };
 }
