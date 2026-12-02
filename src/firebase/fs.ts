@@ -54,25 +54,32 @@ async function flush() {
   scheduled = false;
   const items = queue;
   queue = [];
-  // keep each request small: ≤ 30 operations, ≤ 2 commits
+  // keep each request small (≤ 30 operations, ≤ 2 commits, ≤ ~600 documents),
+  // so the Worker stays far below its CPU limit
+  const weight = (op: Record<string, unknown>) =>
+    op.t === 'get' ? (op.ids as unknown[]).length : op.t === 'query' ? Number(op.limit || 500) : op.t === 'commit' ? (op.writes as unknown[]).length : 1;
   const groups: Pending[][] = [];
   let cur: Pending[] = [];
   let commits = 0;
+  let load = 0;
   for (const it of items) {
     const isCommit = it.op.t === 'commit';
-    if (cur.length >= 30 || (isCommit && commits >= 2)) {
+    const w = weight(it.op);
+    if (cur.length && (cur.length >= 30 || (isCommit && commits >= 2) || load + w > 600)) {
       groups.push(cur);
       cur = [];
       commits = 0;
+      load = 0;
     }
     cur.push(it);
+    load += w;
     if (isCommit) commits++;
   }
   if (cur.length) groups.push(cur);
   await Promise.all(
     groups.map(async (g) => {
       try {
-        const res = await apiCall<{ results: Array<{ r?: unknown; e?: { code: string; message: string } }> }>('/db', { ops: g.map((x) => x.op) });
+        const res = await sendWithRetry(g.map((x) => x.op));
         g.forEach((x, i) => {
           const out = res.results[i];
           if (!out || out.e) x.reject(toError(out?.e || { code: 'internal', message: 'No result' }));
@@ -83,6 +90,39 @@ async function flush() {
       }
     })
   );
+}
+
+type DbResults = { results: Array<{ r?: unknown; e?: { code: string; message: string } }> };
+
+/** A request may be sent again only if doing it twice changes nothing ("+1" counters are the exception). */
+function safeToResend(ops: Array<Record<string, unknown>>) {
+  return ops.every((op) =>
+    op.t !== 'commit' ||
+    (op.writes as Array<{ data?: Record<string, unknown> }>).every(
+      (w) => !w.data || !Object.values(w.data).some((v) => v && typeof v === 'object' && !Array.isArray(v) && '__inc' in (v as object))
+    )
+  );
+}
+
+/**
+ * Sends one batch of operations. A dropped connection or a server hiccup is
+ * retried (up to 3 tries) when that is harmless: reads, and writes that put a
+ * document in a given state. Transactions are safe too: if the first try had
+ * in fact been saved, the retry sees the changed version and the transaction
+ * re-reads and recognises its own work.
+ */
+async function sendWithRetry(ops: Array<Record<string, unknown>>): Promise<DbResults> {
+  const resend = safeToResend(ops);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await apiCall<DbResults>('/db', { ops });
+    } catch (err) {
+      const status = Number((err as { status?: number }).status || 0);
+      const transient = (err as { code?: string }).code === 'unavailable' || status === 429 || status >= 500;
+      if (!resend || !transient || attempt >= 2) throw err;
+      await new Promise((r) => setTimeout(r, 400 * (attempt + 1) + Math.random() * 300));
+    }
+  }
 }
 
 export function dbOp<T>(op: Record<string, unknown>): Promise<T> {

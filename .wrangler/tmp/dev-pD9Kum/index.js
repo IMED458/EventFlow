@@ -106,7 +106,16 @@ function ensureSchema(env) {
       `CREATE TABLE IF NOT EXISTS auth_users (id TEXT PRIMARY KEY NOT NULL, email TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS auth_sessions (token TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL)`
     );
-    ready = env.DB.batch(stmts.map((s) => env.DB.prepare(s))).catch((err) => {
+    const version = `v${stmts.length}-${COLLECTIONS.length}`;
+    ready = (async () => {
+      const row = await env.DB.prepare(`SELECT v FROM schema_info WHERE id = 1`).first().catch(() => null);
+      if (row?.v === version) return;
+      await env.DB.batch([
+        ...stmts.map((s) => env.DB.prepare(s)),
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS schema_info (id INTEGER PRIMARY KEY, v TEXT NOT NULL)`),
+        env.DB.prepare(`INSERT INTO schema_info (id, v) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET v = excluded.v`).bind(version)
+      ]);
+    })().catch((err) => {
       ready = null;
       throw err;
     });
@@ -578,7 +587,7 @@ var jsonError = /* @__PURE__ */ __name(async (request, env, _ctx, middlewareCtx)
 }, "jsonError");
 var middleware_miniflare3_json_error_default = jsonError;
 
-// .wrangler/tmp/bundle-GM1G4M/middleware-insertion-facade.js
+// .wrangler/tmp/bundle-qOFVM4/middleware-insertion-facade.js
 var __INTERNAL_WRANGLER_MIDDLEWARE__ = [
   middleware_ensure_req_body_drained_default,
   middleware_miniflare3_json_error_default
@@ -610,7 +619,7 @@ function __facade_invoke__(request, env, ctx, dispatch, finalMiddleware) {
 }
 __name(__facade_invoke__, "__facade_invoke__");
 
-// .wrangler/tmp/bundle-GM1G4M/middleware-loader.entry.ts
+// .wrangler/tmp/bundle-qOFVM4/middleware-loader.entry.ts
 var __Facade_ScheduledController__ = class ___Facade_ScheduledController__ {
   constructor(scheduledTime, cron, noRetry) {
     this.scheduledTime = scheduledTime;

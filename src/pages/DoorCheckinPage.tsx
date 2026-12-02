@@ -64,14 +64,20 @@ const ScanFlash: React.FC<{
           ? L('აქ შესვლა არ შეიძლება', 'Not allowed here')
           : flash.status === 'EXPIRED'
             ? L('ვადაგასულია', 'Expired')
-            : flash.status === 'ERROR'
-              ? L('შეცდომა', 'Error')
-              : L('არავალიდური კოდი', 'Invalid code');
+            : flash.status === 'NETWORK'
+              ? L('კავშირი არ არის', 'No connection')
+              : flash.status === 'ERROR'
+                ? L('შეცდომა', 'Error')
+                : L('არავალიდური კოდი', 'Invalid code');
+  // when a used ticket was used: door staff can tell "just now, this guest" from "an hour ago, a copy"
+  const usedAt = flash.status === 'ALREADY_USED' && flash.pass?.lastEntryAt ? new Date(flash.pass.lastEntryAt) : null;
+  const ago = usedAt ? Math.max(0, Math.round((Date.now() - usedAt.getTime()) / 60000)) : 0;
+  const network = flash.status === 'NETWORK';
   return (
     <button
       type="button"
       onClick={onClose}
-      className={`absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center text-white ${ok ? 'bg-emerald-600/95' : 'bg-red-600/95'}`}
+      className={`absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center text-white ${ok ? 'bg-emerald-600/95' : network ? 'bg-amber-600/95' : 'bg-red-600/95'}`}
     >
       {ok ? <CheckCircle2 className="h-24 w-24" strokeWidth={2.2} /> : <XCircle className="h-24 w-24" strokeWidth={2.2} />}
       <span className="text-3xl font-black leading-tight sm:text-4xl">{title}</span>
@@ -80,6 +86,13 @@ const ScanFlash: React.FC<{
         <span className="text-sm font-semibold opacity-90">
           {flash.pass.categoryName} · {flash.pass.ticketNumber}
           {flash.pass.allowedAdmissions > 1 ? ` · ${flash.pass.usedAdmissions}/${flash.pass.allowedAdmissions}` : ''}
+        </span>
+      )}
+      {usedAt && (
+        <span className="rounded-xl bg-black/25 px-4 py-2 text-base font-bold">
+          {L('შევიდა', 'Entered')} {usedAt.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false })}
+          {' · '}
+          {ago < 1 ? L('ახლახან', 'just now') : L(`${ago} წუთის წინ`, `${ago} min ago`)}
         </span>
       )}
       {!ok && <span className="max-w-xs text-sm opacity-90">{lang === 'ka' ? flash.messageKa : flash.messageEn}</span>}
@@ -253,7 +266,9 @@ export const DoorCheckinPage: React.FC = () => {
   // on top of the camera, the camera never stops, and the next code is read as
   // soon as the previous answer arrives.
   const busyRef = useRef(false);
-  const lastCodeRef = useRef<{ code: string; at: number }>({ code: '', at: 0 });
+  const lastCodeRef = useRef<{ code: string; at: number; hold: number }>({ code: '', at: 0, hold: 4000 });
+  // scans whose answer never arrived: rescanning the same code reuses the id
+  const unansweredRef = useRef(new Map<string, { id: string; at: number }>());
   const flashTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [flash, setFlash] = useState<Record<string, any> | null>(null);
   const [scanCount, setScanCount] = useState(0);
@@ -262,11 +277,12 @@ export const DoorCheckinPage: React.FC = () => {
     async (raw: string, opts: { reentry?: boolean; passId?: string } = {}) => {
       const code = raw.trim();
       if (!code || busyRef.current) return;
-      if (!online) {
-        showToast(t.common.offline, 'error');
-        return;
-      }
       busyRef.current = true;
+      // one id per scan: if the answer is lost and the ticket is scanned again,
+      // the server recognises the same entry (green, never a false "already used")
+      const pending = unansweredRef.current.get(code);
+      const scanId = pending && Date.now() - pending.at < 5 * 60_000 ? pending.id : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+      const isNetwork = (e: unknown) => /OFFLINE|unavailable/i.test(String((e as { code?: string })?.code || '')) || /ინტერნეტ|network|fetch/i.test(String((e as Error)?.message || ''));
       setVerifying(true);
       if (flashTimer.current) clearTimeout(flashTimer.current);
       setFlash({ status: 'CHECKING' });
@@ -279,19 +295,37 @@ export const DoorCheckinPage: React.FC = () => {
           });
           res = { ...(flash || {}), status: 'ADMITTED', admitted: true, messageKa: 'ხელახალი შესვლა დადასტურებულია', messageEn: 'Re-entry confirmed' };
         } else {
-          res = await apiFetch<Record<string, any>>('/checkin/scan', {
-            method: 'POST',
-            body: JSON.stringify({
-              code,
-              gateId: selectedGateId || null,
-              zoneId: isZoneCheckpoint ? selectedZoneId || null : null,
-              isZoneCheckpoint,
-              zoneDirection,
-              hintEventId: selectedEventId || null,
-            }),
-          });
+          const send = () =>
+            apiFetch<Record<string, any>>('/checkin/scan', {
+              method: 'POST',
+              body: JSON.stringify({
+                code,
+                scanId,
+                gateId: selectedGateId || null,
+                zoneId: isZoneCheckpoint ? selectedZoneId || null : null,
+                isZoneCheckpoint,
+                zoneDirection,
+                hintEventId: selectedEventId || null,
+              }),
+            });
+          // the door never waits more than 10 s: after that the scanner is free again
+          // (the request is resent automatically inside; a late answer is harmless)
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            res = await Promise.race([
+              send(),
+              new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(Object.assign(new Error('timeout'), { code: 'OFFLINE' })), 10_000);
+              }),
+            ]);
+          } finally {
+            clearTimeout(timer);
+          }
+          unansweredRef.current.delete(code);
         }
         setFlash({ ...res, code });
+        // the ticket may stay in front of the camera: after a verdict, the same code is ignored for a while
+        lastCodeRef.current = { code, at: Date.now(), hold: res.admitted ? 20_000 : 5_000 };
         if (res.admitted) {
           playTone('success');
           navigator.vibrate?.(90);
@@ -306,8 +340,16 @@ export const DoorCheckinPage: React.FC = () => {
       } catch (err) {
         playTone('error');
         navigator.vibrate?.([140, 70, 140]);
-        setFlash({ status: 'ERROR', admitted: false, messageKa: err instanceof Error ? err.message : 'შეცდომა', messageEn: err instanceof Error ? err.message : 'Error', code });
-        flashTimer.current = setTimeout(() => setFlash(null), 3500);
+        const network = isNetwork(err) || /timeout/i.test(String((err as Error)?.message || ''));
+        if (network && !opts.reentry) unansweredRef.current.set(code, { id: scanId, at: Date.now() });
+        setFlash({
+          status: network ? 'NETWORK' : 'ERROR', admitted: false, code,
+          messageKa: network ? 'ინტერნეტი არ მუშაობს — ბილეთი არ შემოწმდა. სცადეთ ისევ.' : err instanceof Error ? err.message : 'შეცდომა',
+          messageEn: network ? 'No connection — the ticket was not checked. Scan again.' : err instanceof Error ? err.message : 'Error',
+        });
+        // after an error the same ticket can be scanned again right away
+        lastCodeRef.current = { code: '', at: 0, hold: 0 };
+        flashTimer.current = setTimeout(() => setFlash(null), 4000);
       } finally {
         busyRef.current = false;
         setVerifying(false);
@@ -323,10 +365,10 @@ export const DoorCheckinPage: React.FC = () => {
 
   const onDecoded = (data: string) => {
     const now = Date.now();
-    // the same code still in front of the camera: ignore for 4 s; a new code is read at once
-    if (data === lastCodeRef.current.code && now - lastCodeRef.current.at < 4000) return;
+    // the same code still in front of the camera is ignored for a while; a new code is read at once
+    if (data === lastCodeRef.current.code && now - lastCodeRef.current.at < lastCodeRef.current.hold) return;
     if (busyRef.current) return;
-    lastCodeRef.current = { code: data, at: now };
+    lastCodeRef.current = { code: data, at: now, hold: 4000 };
     scanCodeRef.current(data);
   };
 
@@ -411,6 +453,44 @@ export const DoorCheckinPage: React.FC = () => {
     }
   };
 
+  // Keep the screen on while scanning, and bring the camera back if the phone
+  // locked the screen or the app was in the background (iOS stops the stream).
+  useEffect(() => {
+    if (!cameraActive) return;
+    let lock: { release: () => Promise<void> } | null = null;
+    const requestLock = async () => {
+      try {
+        lock = await (navigator as any).wakeLock?.request('screen');
+      } catch {
+        lock = null;
+      }
+    };
+    void requestLock();
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return;
+      void requestLock();
+      const track = streamRef.current?.getVideoTracks()[0];
+      if (!track || track.readyState === 'ended') {
+        stopCamera();
+        void startCameraRef.current();
+      } else if (videoRef.current?.paused) {
+        videoRef.current.play().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    const track = streamRef.current?.getVideoTracks()[0];
+    const onEnded = () => {
+      stopCamera();
+      setTimeout(() => void startCameraRef.current(), 500);
+    };
+    track?.addEventListener('ended', onEnded);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisible);
+      track?.removeEventListener('ended', onEnded);
+      void lock?.release().catch(() => {});
+    };
+  }, [cameraActive, stopCamera]);
+
   // Door phones: reopen the camera automatically if it was on last time.
   useEffect(() => {
     let wanted = false;
@@ -422,6 +502,9 @@ export const DoorCheckinPage: React.FC = () => {
     if (wanted && typeof navigator.mediaDevices !== 'undefined') startCamera();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const startCameraRef = useRef(startCamera);
+  startCameraRef.current = startCamera;
 
   const handleQrFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];

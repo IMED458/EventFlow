@@ -5,7 +5,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const port = 8790 + Math.floor(Math.random() * 100);
+import { createServer } from 'node:net';
+// a port nothing else is using
+const port = await new Promise((resolve) => {
+  const srv = createServer().listen(0, '127.0.0.1', () => {
+    const p = srv.address().port;
+    srv.close(() => resolve(p));
+  });
+});
 const state = mkdtempSync(join(tmpdir(), 'eventflow-d1-'));
 const dev = spawn('npx', ['wrangler', 'dev', '--local', '--port', String(port), '--persist-to', state, '--log-level', 'warn'], { stdio: ['ignore', 'pipe', 'pipe'] });
 let log = '';

@@ -40,16 +40,24 @@ export class NetworkError extends Error {
 }
 
 /** POST/GET to the Worker. Rejects with { status, code, message } on errors. */
+/** A request that gets no answer in this time is given up (a stalled connection must never freeze a screen). */
+const TIMEOUT_MS = 12_000;
+
 export async function apiCall<T>(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
   let res: Response;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), TIMEOUT_MS) : null;
   try {
     res = await fetch(apiBase() + path, {
       method,
       headers: { 'Content-Type': 'application/json', ...(getToken() ? { Authorization: `Bearer ${getToken()}` } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: controller?.signal,
     });
   } catch {
     throw new NetworkError('ინტერნეტთან კავშირი ვერ დამყარდა. სცადეთ ხელახლა.');
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   const data = (await res.json().catch(() => ({}))) as { error?: { code: string; message: string } } & T;
   if (!res.ok || data.error) {

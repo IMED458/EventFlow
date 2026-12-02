@@ -234,9 +234,9 @@ export async function admit(body: Row) {
   const admissionId = `adm_${safeDocId(idem)}`;
   try {
     const result = await runTransaction(db(), async (tx) => {
-      const existing = await tx.get(ref(C.admissions, admissionId));
+      // both reads in one round trip
+      const [existing, snap] = await Promise.all([tx.get(ref(C.admissions, admissionId)), tx.get(ref(C.passes, passId))]);
       if (existing.exists()) return { idempotentReplay: true, zoneOnly: false, transaction: { id: existing.id, ...existing.data() }, eventId };
-      const snap = await tx.get(ref(C.passes, passId));
       if (!snap.exists()) throw new ApiError(404, 'INVALID', 'ბილეთი ვერ მოიძებნა');
       const p = snap.data();
       if (p.status !== 'active') throw new ApiError(409, 'REVOKED', 'ბილეთი გაუქმებულია ან არააქტიურია');
@@ -375,7 +375,15 @@ export async function scanAndAdmit(body: Row) {
   }
   const eventId = String(pass.event_id);
   await ensureCheckinAccess(u, eventId, isZone);
-  const [event, cat] = await Promise.all([cachedRow(C.events, eventId), cachedRow(C.categories, pass.category_id)]);
+  // The phone resends a scan (same scanId) when the answer was lost on a bad
+  // connection. If that scan was already recorded, it is the same entry: green.
+  const scanId = String(body.scanId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+  const idem = scanId ? `scan_${pass.id}_${scanId}` : `scan_${pass.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const [replay, event, cat] = await Promise.all([
+    scanId && !isZone ? getRow(C.admissions, `adm_${safeDocId(idem)}`) : Promise.resolve(null),
+    cachedRow(C.events, eventId),
+    cachedRow(C.categories, pass.category_id),
+  ]);
   const scoped = await scopedGateZone(eventId, body.gateId, body.zoneId);
   const targetZoneId = scoped.zone?.id || (scoped.gate?.zone_id ?? null);
   const info = {
@@ -391,6 +399,12 @@ export async function scanAndAdmit(body: Row) {
       lastEntryAt: pass.last_entry_at || null,
     },
   };
+  if (replay && replay.status === 'committed') {
+    return {
+      status: 'ADMITTED', admitted: true, zoneOnly: false, replay: true,
+      messageKa: 'შესვლა დადასტურებულია', messageEn: 'Entry confirmed', ...info,
+    };
+  }
   const evaluation = evaluateScanAccess({
     passExists: true, passEventId: eventId, selectedEventId: eventId, passStatus: pass.status, credentialActive: pass.status === 'active',
     allowedAdmissions: Number(pass.allowed_admissions), usedAdmissions: Number(pass.used_admissions), allowReentry: Boolean(pass.allow_reentry),
@@ -407,7 +421,7 @@ export async function scanAndAdmit(body: Row) {
   try {
     const res = await admit({
       passId: pass.id, gateId: scoped.gate?.id ?? null, zoneId: isZone ? targetZoneId : null, method: 'qr', peopleCount: 1,
-      idempotencyKey: `scan_${pass.id}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`, isZoneCheckpoint: isZone,
+      idempotencyKey: idem, isZoneCheckpoint: isZone,
       zoneDirection: body.zoneDirection,
     });
     return {

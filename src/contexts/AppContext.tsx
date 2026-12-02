@@ -201,22 +201,59 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return run;
   }, [user, selectedEventId, apiFetch]);
 
+  // Who is signed in. A dropped connection must never sign anyone out (a door
+  // phone reopening the app during a network blip keeps working): only a real
+  // "not signed in" answer from the server clears the session.
   useEffect(() => {
     let active = true;
-    (async () => {
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const CACHE = 'eventflow.user';
+    const check = async (first: boolean) => {
       try {
         const data = await apiFetch<{ user: AuthUser }>('/auth/me');
-        if (active) setUser(data.user);
-      } catch {
-        if (active) setUser(null);
+        if (!active) return;
+        setUser(data.user);
+        try { localStorage.setItem(CACHE, JSON.stringify(data.user)); } catch { /* private mode */ }
+      } catch (err) {
+        if (!active) return;
+        const status = (err as { status?: number }).status;
+        if (status === 401 || status === 403) {
+          setUser(null);
+          try { localStorage.removeItem(CACHE); } catch { /* ignore */ }
+        } else {
+          // offline / server unreachable: keep the last known user and try again shortly
+          if (first) {
+            try {
+              const cached = localStorage.getItem(CACHE);
+              if (cached) setUser(JSON.parse(cached));
+            } catch { /* ignore */ }
+          }
+          retry = setTimeout(() => void check(false), 5000);
+        }
       } finally {
-        if (active) setAuthLoading(false);
+        if (active && first) setAuthLoading(false);
       }
-    })();
+    };
+    void check(true);
     return () => {
       active = false;
+      clearTimeout(retry);
     };
   }, [apiFetch]);
+
+  useEffect(() => {
+    if (!user) return;
+    const again = () => void refreshEvents();
+    window.addEventListener('online', again);
+    // while the event list is still empty (it failed offline), retry every 10 s
+    const timer = setInterval(() => {
+      if (events.length === 0) again();
+    }, 10_000);
+    return () => {
+      window.removeEventListener('online', again);
+      clearInterval(timer);
+    };
+  }, [user, refreshEvents, events.length]);
 
   useEffect(() => {
     if (user) {
@@ -242,6 +279,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }, 120_000);
     return () => clearInterval(timer);
   }, [user, selectedEventId, refreshEventContext]);
+
+  // remember who is signed in (used only when the server can't be reached at start)
+  useEffect(() => {
+    try {
+      if (user) localStorage.setItem('eventflow.user', JSON.stringify(user));
+      else if (!authLoading) localStorage.removeItem('eventflow.user');
+    } catch {
+      // private mode
+    }
+  }, [user, authLoading]);
 
   const setAuthSession = useCallback((u: AuthUser, token?: string) => {
     void token;

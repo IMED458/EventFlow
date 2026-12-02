@@ -492,3 +492,133 @@ test('several links: personal link with a fixed 500 tickets, extra shared links,
   await logout();
   assert.equal((await call('GET', `/public/invite/${extra}`)).event.availability, 'open'); // other links keep working
 });
+
+test('everything else: gates, zones, group passes, re-entry, reversal, guests, templates, reports, profile, delete event', async () => {
+  await loginAs(ADMIN);
+  const id = (await call('POST', '/events', { name: 'Full Audit', venueName: 'Arena', startAt: '2030-11-01T19:00', endAt: '2030-11-02T03:00', totalCapacity: 500, hasVip: true })).event.id;
+
+  // organisation, roles, profile
+  assert.ok((await call('GET', '/organization')).organization.name);
+  await call('PATCH', '/organization', { name: 'Test Org 2' });
+  assert.equal((await call('GET', '/organization')).organization.name, 'Test Org 2');
+  assert.ok((await call('GET', '/roles')).roles.length >= 5);
+  await call('PATCH', '/auth/profile', { fullName: 'Owner Renamed', phone: '+995555000111' });
+  assert.equal((await call('GET', '/auth/me')).user.fullName, 'Owner Renamed');
+  assert.equal((await call('GET', '/ai/status')).configured, false);
+  assert.ok((await call('POST', '/auth/forgot-password', { email: 'x@x.ge' })).ok);
+
+  // zones + gates; a category allowed only at gate A and only in the VIP zone
+  const vip = (await call('POST', `/events/${id}/zones`, { name: 'VIP Lounge', code: 'vip2', isRestricted: true })).zone;
+  const gateA = (await call('POST', `/events/${id}/gates`, { name: 'Gate A', code: 'ga' })).gate;
+  const gateB = (await call('POST', `/events/${id}/gates`, { name: 'Gate B', code: 'gb' })).gate;
+  const cat = (await call('POST', `/events/${id}/categories`, { name: 'Group 3', totalQuantity: 2, maxAdmissionsPerPass: 3, allowReentry: true, allowedGateIds: [gateA.id], allowedZoneIds: [vip.id] })).category;
+  await call('PATCH', `/events/${id}/categories/${cat.id}`, { color: '#FF0000' });
+  assert.equal((await call('GET', `/events/${id}/categories`)).categories.find((c: any) => c.id === cat.id).color, '#FF0000');
+
+  // category limit: 2 passes allowed, a third is refused
+  const two = await call('POST', `/events/${id}/passes/batch`, { categoryId: cat.id, quantity: 2, allowedAdmissionsPerPass: 3 });
+  assert.equal(two.issuedCount, 2);
+  await expectError(call('POST', `/events/${id}/passes/batch`, { categoryId: cat.id, quantity: 1 }), 'INSUFFICIENT_INVENTORY');
+  const p1 = two.passes[0].id;
+  const qr1 = (await call('GET', `/events/${id}/passes/${p1}/qr`)).qrToken;
+
+  // wrong gate is refused, right gate admits; a group pass admits 3 people, one at a time
+  const atB = await call('POST', '/checkin/scan', { code: qr1, gateId: gateB.id, scanId: 'wb1' });
+  assert.equal(atB.admitted, false);
+  assert.equal(atB.status, 'WRONG_GATE');
+  for (let i = 1; i <= 3; i++) {
+    const r = await call('POST', '/checkin/scan', { code: qr1, gateId: gateA.id, scanId: `ga${i}` });
+    assert.equal(r.admitted, true, `entry ${i}`);
+  }
+  const fourth = await call('POST', '/checkin/scan', { code: qr1, gateId: gateA.id, scanId: 'ga4' });
+  assert.equal(fourth.admitted, false);
+  assert.equal(fourth.status, 'ALREADY_USED');
+  assert.ok(fourth.pass.lastEntryAt, 'used tickets show when they were used');
+  assert.equal(fourth.canReenter, true);
+  // the same scan sent again (lost answer) is the same entry, not "already used"
+  const again = await call('POST', '/checkin/scan', { code: qr1, gateId: gateA.id, scanId: 'ga3' });
+  assert.equal(again.admitted, true);
+  assert.equal(again.replay, true);
+  // re-entry allowed for this category
+  const re = await call('POST', '/checkin/admit', { passId: p1, gateId: gateA.id, isReentry: true, idempotencyKey: 're-1' });
+  assert.equal(re.transaction.people_count, 0);
+  // zone checkpoint: VIP ok for this category
+  const z = await call('POST', '/checkin/scan', { code: qr1, isZoneCheckpoint: true, zoneId: vip.id, zoneDirection: 'entry' });
+  assert.equal(z.admitted, true);
+  assert.equal(z.zoneOnly, true);
+
+  // a door mistake is reversed: the seat comes back and the numbers go down
+  const p2 = two.passes[1].id;
+  const adm = await call('POST', `/events/${id}/checkin/admit`, { passId: p2, gateId: gateA.id, idempotencyKey: 'rev-1', peopleCount: 2 });
+  let st = (await call('GET', `/events/${id}/stats`)).stats;
+  const before = st.totalPeopleAdmitted;
+  await call('POST', `/events/${id}/checkin/reverse`, { transactionId: adm.transaction.id, reason: 'wrong person' });
+  await expectError(call('POST', `/events/${id}/checkin/reverse`, { transactionId: adm.transaction.id, reason: 'twice' }), 'ALREADY_REVERSED');
+  st = (await call('GET', `/events/${id}/stats`)).stats;
+  assert.equal(st.totalPeopleAdmitted, before - 2);
+  const v = await call('POST', `/events/${id}/checkin/verify`, { code: (await call('GET', `/events/${id}/passes/${p2}/qr`)).qrToken });
+  assert.equal(v.canAdmit, true);
+
+  // guests: list, add, edit, import, assign to a pass, manual list entry, delete
+  const list = (await call('POST', `/events/${id}/guest-lists`, { name: 'Partners' })).guestList;
+  assert.ok((await call('GET', `/events/${id}/guest-lists`)).guestLists.some((l: any) => l.id === list.id));
+  const g = { id: (await call('POST', `/events/${id}/guests`, { firstName: 'ლევან', lastName: 'ხარაძე', guestListId: list.id })).guestId };
+  await call('PATCH', `/events/${id}/guests/${g.id}`, { company: 'ACME' });
+  const imp = await call('POST', `/events/${id}/guests/import`, { guestListId: list.id, rows: [{ firstName: 'ანი', lastName: 'ბერიძე' }, { firstName: 'გია', lastName: 'კაპანაძე' }] });
+  assert.equal(imp.importedCount, 2);
+  const general = (await call('GET', `/events/${id}/categories`)).categories.find((c: any) => !c.unlimited && c.id !== cat.id);
+  const one = await call('POST', `/events/${id}/passes/batch`, { categoryId: general.id, quantity: 1 });
+  await call('POST', `/events/${id}/passes/${one.passes[0].id}/assign-guest`, { guestId: g.id });
+  const manual = await call('POST', `/events/${id}/checkin/manual-guest`, { guestId: g.id, idempotencyKey: 'man-1' });
+  assert.equal(manual.transaction.method, 'manual');
+  const found = (await call('GET', `/events/${id}/guests?q=ანი`)).guests;
+  assert.ok(found.length >= 1);
+  await call('DELETE', `/events/${id}/guests/${found[0].id}`);
+  const others = (await call('GET', `/events/${id}/guests?pageSize=50`)).guests.filter((x: any) => x.id !== g.id);
+  await call('POST', `/events/${id}/guests/bulk-delete`, { guestIds: others.map((x: any) => x.id) });
+
+  // event staff assignment
+  const staff = (await call('GET', '/staff')).staff;
+  const door = staff.find((s: any) => s.role_code !== 'super_admin');
+  if (door) {
+    await call('POST', `/events/${id}/staff`, { userId: door.id, roleCode: 'door_staff', assignedGateId: gateA.id });
+    assert.ok((await call('GET', `/events/${id}/staff`)).staff.some((s: any) => s.user_id === door.id || s.id === door.id));
+  }
+
+  // designs
+  const tpls = (await call('GET', `/events/${id}/templates`)).templates;
+  const dup = await call('POST', `/events/${id}/templates/${tpls[0].id}/duplicate`);
+  const dupId = dup.templateId;
+  await call('PATCH', `/events/${id}/templates/${dupId}`, { name: 'Copy renamed' });
+  await call('POST', `/events/${id}/templates/restore-defaults`);
+  assert.ok((await call('GET', `/events/${id}/templates`)).templates.some((t: any) => t.name === 'Copy renamed'));
+  await call('POST', `/events/${id}/invitation-artifacts`, { items: [] }).catch(() => undefined);
+
+  // reports and logs
+  const rep = await call('GET', `/events/${id}/reports`);
+  assert.ok(rep);
+  const sum = await call('GET', `/events/${id}/summary`);
+  assert.ok(sum);
+  const audit = (await call('GET', `/events/${id}/audit-logs`)).auditLogs;
+  assert.ok(audit.some((a: any) => a.action === 'ADMISSION_REVERSED'));
+  const logs = await call('GET', `/events/${id}/checkin/logs`);
+  assert.ok(logs.admissions.length >= 5);
+  assert.ok(logs.scanAttempts.some((a: any) => a.result_code === 'WRONG_GATE'));
+
+  // invite registration: edit and block
+  const s = await call('PUT', `/events/${id}/invites/settings`, { enabled: true, totalLimit: 0, maxPerPhone: 2 });
+  await logout();
+  const r = await call('POST', `/public/invite/${s.settings.token}/start`, { firstName: 'მარი', lastName: 'ჯაში', phone: '599888777', quantity: 2 });
+  await loginAs(ADMIN);
+  await call('PATCH', `/events/${id}/invites/registrations/${r.result.registrationId}`, { firstName: 'მარიამ', lastName: 'ჯაში', phone: '599888777' });
+  await call('POST', `/events/${id}/invites/registrations/${r.result.registrationId}/block`, { blocked: true });
+  const det = await call('GET', `/events/${id}/invites/registrations/${r.result.registrationId}`);
+  assert.equal(det.registration.firstName, 'მარიამ');
+  assert.equal(det.registration.status, 'blocked');
+
+  // deleting the event removes it with everything in it; its tickets stop scanning
+  await call('DELETE', `/events/${id}`);
+  assert.equal((await call('GET', '/events')).events.some((e: any) => e.id === id), false);
+  assert.equal((await call('POST', '/checkin/scan', { code: qr1, scanId: 'after-delete' })).status, 'INVALID');
+  await logout();
+});

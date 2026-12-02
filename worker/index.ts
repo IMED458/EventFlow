@@ -105,7 +105,17 @@ function ensureSchema(env: Env) {
       `CREATE TABLE IF NOT EXISTS auth_users (id TEXT PRIMARY KEY NOT NULL, email TEXT NOT NULL UNIQUE, hash TEXT NOT NULL, salt TEXT NOT NULL, created_at TEXT NOT NULL)`,
       `CREATE TABLE IF NOT EXISTS auth_sessions (token TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL, expires_at INTEGER NOT NULL)`
     );
-    ready = env.DB.batch(stmts.map((s) => env.DB.prepare(s))).catch((err) => {
+    // A fresh Worker instance only checks one row; the full layout runs once per schema version.
+    const version = `v${stmts.length}-${COLLECTIONS.length}`;
+    ready = (async () => {
+      const row = await env.DB.prepare(`SELECT v FROM schema_info WHERE id = 1`).first<{ v: string }>().catch(() => null);
+      if (row?.v === version) return;
+      await env.DB.batch([
+        ...stmts.map((s) => env.DB.prepare(s)),
+        env.DB.prepare(`CREATE TABLE IF NOT EXISTS schema_info (id INTEGER PRIMARY KEY, v TEXT NOT NULL)`),
+        env.DB.prepare(`INSERT INTO schema_info (id, v) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET v = excluded.v`).bind(version),
+      ]);
+    })().catch((err) => {
       ready = null;
       throw err;
     });

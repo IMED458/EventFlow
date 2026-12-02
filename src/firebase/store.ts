@@ -48,7 +48,7 @@ function toWire(constraints: QueryConstraint[]): Wire {
 }
 const toRows = (raw: RawRow[]): Row[] => raw.map(([id, data]) => ({ id, ...JSON.parse(data) }));
 
-/** Query a collection. Without a limit every match is returned, 1000 per request. */
+/** Query a collection. Without a limit every match is returned, 500 per request. */
 export async function listRows(col: string, ...constraints: QueryConstraint[]): Promise<Row[]> {
   const w = toWire(constraints);
   if (w.limit !== undefined || w.order.length) {
@@ -57,9 +57,9 @@ export async function listRows(col: string, ...constraints: QueryConstraint[]): 
   const out: Row[] = [];
   let after: string | undefined;
   for (;;) {
-    const page = await dbOp<RawRow[]>({ t: 'query', col, where: w.where, order: [], limit: 1000, ...(after !== undefined ? { after } : {}) });
+    const page = await dbOp<RawRow[]>({ t: 'query', col, where: w.where, order: [], limit: 500, ...(after !== undefined ? { after } : {}) });
     out.push(...toRows(page));
-    if (page.length < 1000) return out;
+    if (page.length < 500) return out;
     after = page[page.length - 1][0];
   }
 }
@@ -91,14 +91,14 @@ export async function sumWhere(col: string, field: string, ...constraints: Query
 export async function getMany(col: string, ids: Array<string | null | undefined>): Promise<Map<string, Row>> {
   const unique = Array.from(new Set(ids.filter(Boolean) as string[]));
   const out = new Map<string, Row>();
-  const parts = await Promise.all(chunk(unique, 1000).map((part) => getRaw(col, part)));
+  const parts = await Promise.all(chunk(unique, 300).map((part) => getRaw(col, part)));
   parts.forEach((m) => m.forEach((hit, id) => out.set(id, { id, ...hit.data })));
   return out;
 }
 
-/** Writes in atomic chunks of ≤400 operations. */
+/** Writes in atomic chunks of ≤60 operations (keeps each request far below the Worker's CPU limit). */
 export async function commitInChunks(ops: Array<(b: WriteBatch) => void>) {
-  for (const part of chunk(ops, 400)) {
+  for (const part of chunk(ops, 60)) {
     const b = writeBatch();
     part.forEach((op) => op(b));
     await b.commit();
